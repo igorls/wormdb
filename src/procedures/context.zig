@@ -121,13 +121,19 @@ pub const Ctx = struct {
     }
 
     /// Release all shard locks acquired during this procedure.
-    /// Called automatically by the executor after the procedure returns.
-    pub fn deinit(self: *Ctx) void {
+    /// Safe to call mid-procedure before running lock-free helpers (`getCopy`/`scan`).
+    pub fn unlockAll(self: *Ctx) void {
         // Unlock in reverse order for proper nesting
         while (self.lock_count > 0) {
             self.lock_count -= 1;
             self.store.shards[self.locked_shards[self.lock_count]].mutex.unlock();
         }
+    }
+
+    /// Release all shard locks acquired during this procedure.
+    /// Called automatically by the executor after the procedure returns.
+    pub fn deinit(self: *Ctx) void {
+        self.unlockAll();
     }
 
     // ╔═══════════════════════════════════════════════╗
@@ -323,6 +329,26 @@ pub const Ctx = struct {
         self.store.setUnsafe(key, val, false) catch {};
     }
 
+    /// Set an ephemeral (in-memory, non-WAL) key safely without retaining its shard lock.
+    /// Must be called while holding no Ctx shard locks (mirrors `getCopy`).
+    pub fn setEphemeral(self: *Ctx, key: []const u8, val: []const u8) void {
+        self.assertNoHeldShardLocks("setEphemeral");
+        const si = shardIndexFn(key);
+        self.store.shards[si].mutex.lock();
+        defer self.store.shards[si].mutex.unlock();
+        self.store.setUnsafe(key, val, false) catch {};
+    }
+
+    /// Delete an ephemeral (in-memory, non-WAL) key safely without retaining its shard lock.
+    /// Must be called while holding no Ctx shard locks (mirrors `getCopy`).
+    pub fn delEphemeral(self: *Ctx, key: []const u8) void {
+        self.assertNoHeldShardLocks("delEphemeral");
+        const si = shardIndexFn(key);
+        self.store.shards[si].mutex.lock();
+        defer self.store.shards[si].mutex.unlock();
+        self.store.deleteUnsafe(key);
+    }
+
     /// Set a key durably — goes through the full WAL path and (if a cluster
     /// handle is attached) replicates the write to peers. Matches wire-level
     /// SET semantics: local commit is authoritative; replication failures
@@ -495,9 +521,37 @@ pub const Ctx = struct {
         return self._identity;
     }
 
+    /// Get the verified SCT TokenState for this connection, if authenticated.
+    pub fn tokenState(self: *const Ctx) ?*const auth.TokenState {
+        return self.auth_context.tokenState();
+    }
+
+    /// Mint a signed Ed25519 SCT using the configured `auth_mint` signing key.
+    /// Returned `token` is allocated from `self.allocator` (request arena).
+    pub fn mintSct(
+        self: *const Ctx,
+        subject: []const u8,
+        ttl_s: u64,
+        caps: []const auth.Capability,
+    ) !struct { token: []u8, exp: u64, jti: u32 } {
+        const mint = self.auth_mint orelse return error.AuthMintNotConfigured;
+        const effective_ttl: u64 = if (ttl_s == 0) mint.default_ttl_s else ttl_s;
+        if (effective_ttl == 0) return error.InvalidTtl;
+        if (mint.max_ttl_s > 0 and effective_ttl > mint.max_ttl_s) return error.TtlExceedsMax;
+
+        var jti_bytes: [4]u8 = undefined;
+        compat.randomBytes(&jti_bytes);
+        const jti = std.mem.readInt(u32, &jti_bytes, .big);
+        const now_s: u64 = @intCast(@divFloor(self.timestamp(), 1000));
+        const exp = now_s + effective_ttl;
+
+        const token = try auth.encode(subject, now_s, exp, jti, caps, mint.secret_key, self.allocator);
+        return .{ .token = token, .exp = exp, .jti = jti };
+    }
+
     pub fn permits(self: *const Ctx, op: auth.Operation, target: []const u8) bool {
         return switch (self.auth_context) {
-            .trusted, .disabled => true,
+            .trusted, .disabled, .optional => true,
             .enforce => |maybe_state| blk: {
                 const state = maybe_state orelse break :blk false;
                 break :blk state.permits(op, target);
@@ -509,7 +563,7 @@ pub const Ctx = struct {
     /// `TokenState.permitsPrefix` — exact capabilities never cover a range.
     pub fn permitsPrefix(self: *const Ctx, op: auth.Operation, prefix: []const u8) bool {
         return switch (self.auth_context) {
-            .trusted, .disabled => true,
+            .trusted, .disabled, .optional => true,
             .enforce => |maybe_state| blk: {
                 const state = maybe_state orelse break :blk false;
                 break :blk state.permitsPrefix(op, prefix);
@@ -518,10 +572,10 @@ pub const Ctx = struct {
     }
 
     /// Like `permits`, but a wildcard capability does not count (see
-    /// `TokenState.permitsExplicit`). `.trusted`/`.disabled` still pass.
+    /// `TokenState.permitsExplicit`). `.trusted`/`.disabled`/`.optional` still pass.
     pub fn permitsExplicit(self: *const Ctx, op: auth.Operation, target: []const u8) bool {
         return switch (self.auth_context) {
-            .trusted, .disabled => true,
+            .trusted, .disabled, .optional => true,
             .enforce => |maybe_state| blk: {
                 const state = maybe_state orelse break :blk false;
                 break :blk state.permitsExplicit(op, target);
@@ -867,4 +921,39 @@ test "Ctx.getInto, readWithCallback, and valueOwned avoid redundant copies and l
     defer testing.allocator.free(res.value.?);
     try testing.expectEqual(@intFromPtr(owned.ptr), @intFromPtr(res.value.?.ptr));
     try testing.expectEqualStrings("{\"ok\":true}", res.value.?);
+}
+
+test "Ctx optional auth exposes identity and mintSct produces verifiable Ed25519 SCT" {
+    const testing = std.testing;
+    var store: Store = undefined;
+    const kp = auth.generateKeypair();
+    const mint = AuthMintConfig{
+        .secret_key = &kp.secret_key,
+        .default_ttl_s = 300,
+        .max_ttl_s = 3600,
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Unauthenticated optional context: identity is null, mintSct still works with server key.
+    var anon = Ctx.initWithAuth(&store, &.{}, arena, .{ .optional = null }, mint, null, null, null);
+    defer anon.deinit();
+    try testing.expect(anon.identity() == null);
+    try testing.expect(anon.tokenState() == null);
+
+    const caps = [_]auth.Capability{
+        .{ .op = .exec, .match_type = .prefix, .pattern = "aw_" },
+    };
+    const minted = try anon.mintSct("acc_42", 600, &caps);
+    const parsed = try auth.verifyAndParse(minted.token, &[_]auth.PublicKey{kp.public_key}, arena, 3600);
+    try testing.expectEqualStrings("acc_42", parsed.subject);
+    try testing.expect(parsed.permits(.exec, "aw_account_me"));
+
+    // Authenticated optional context: identity and tokenState are populated.
+    var authed = Ctx.initWithAuth(&store, &.{}, arena, .{ .optional = &parsed }, mint, null, null, null);
+    defer authed.deinit();
+    try testing.expectEqualStrings("acc_42", authed.identity().?);
+    try testing.expect(authed.tokenState() != null);
 }

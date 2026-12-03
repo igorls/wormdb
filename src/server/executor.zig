@@ -47,7 +47,7 @@ pub fn execute(ctx: ExecContext, cmd: Command) !Response {
     // `.enforce` runs the capability check for protected commands, while public commands
     // (STATUS/CLUSTER_*/AUTH → no operation) always pass.
     switch (ctx.auth) {
-        .trusted, .disabled => {},
+        .trusted, .disabled, .optional => {},
         .enforce => |maybe_state| {
             if (auth.operationForCommand(cmd) != null) {
                 const state = maybe_state orelse return Response{ .err = "auth required" };

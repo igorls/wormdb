@@ -531,6 +531,10 @@ pub const AuthContext = union(enum) {
     trusted,
     /// Auth explicitly disabled for this listener (logged loudly at startup).
     disabled,
+    /// Mixed-mode listener: wire-level capability gating is bypassed so public
+    /// bootstrap/login procedures remain reachable, while connections that send
+    /// `AUTH` carry their verified `TokenState` into procedures (`ctx.identity()`).
+    optional: ?*const TokenState,
     /// Client call. `null` token ⇒ unauthenticated (only public commands pass).
     enforce: ?*const TokenState,
 
@@ -538,7 +542,15 @@ pub const AuthContext = union(enum) {
     pub fn identity(self: AuthContext) ?[]const u8 {
         return switch (self) {
             .trusted, .disabled => null,
-            .enforce => |ts| if (ts) |s| s.subject else null,
+            .optional, .enforce => |ts| if (ts) |s| s.subject else null,
+        };
+    }
+
+    /// The verified TokenState, if the connection authenticated with a valid SCT.
+    pub fn tokenState(self: AuthContext) ?*const TokenState {
+        return switch (self) {
+            .trusted, .disabled => null,
+            .optional, .enforce => |ts| ts,
         };
     }
 };

@@ -21,11 +21,15 @@ pub const Entry = struct {
 };
 
 /// Captured request data passed to a Route's builder: the path segments AFTER the matched prefix,
-/// plus the raw query string. The domain's builder maps these to procedure args — so all path-param,
-/// query, and key-synthesis logic lives in the domain, not the engine gateway.
+/// plus the raw query string, HTTP method, raw headers block, and bounded request body (for POST).
+/// The domain's builder maps these to procedure args — so all path-param, query, cookie, header,
+/// and key-synthesis logic lives in the domain, not the engine gateway.
 pub const Captures = struct {
     segs: []const []const u8,
     query: []const u8,
+    method: []const u8 = "GET",
+    headers: []const u8 = "",
+    body: []const u8 = "",
 
     /// The i-th captured path segment (after the matched prefix), or null if absent.
     pub fn seg(self: *const Captures, i: usize) ?[]const u8 {
@@ -40,17 +44,51 @@ pub const Captures = struct {
         }
         return null;
     }
+    /// Case-insensitive HTTP request header lookup (e.g. "Cookie", "Origin", "Authorization").
+    pub fn header(self: *const Captures, name: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, self.headers, "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
+    }
+    /// Extract a named cookie value from the `Cookie:` request header, or null.
+    pub fn cookie(self: *const Captures, name: []const u8) ?[]const u8 {
+        const raw = self.header("Cookie") orelse return null;
+        var parts = std.mem.splitScalar(u8, raw, ';');
+        while (parts.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t");
+            const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+            if (std.mem.eql(u8, trimmed[0..eq], name)) return trimmed[eq + 1 ..];
+        }
+        return null;
+    }
+};
+
+/// Shaped HTTP response returned by an optional `ExecCall.response_adapter` so domain routes can
+/// emit redirects (`302`), `Set-Cookie`, `Cache-Control`, or structured error statuses cleanly.
+pub const HttpResponse = struct {
+    status: u16 = 200,
+    content_type: []const u8 = "application/json; charset=utf-8",
+    /// Optional pre-formatted CRLF-terminated headers (`"Header: Value\r\n..."`).
+    extra_headers: []const u8 = "",
+    body: []const u8 = "",
 };
 
 /// The procedure call a Route resolves to: which proc, with which args, response content type, and
-/// the HTTP status — either fixed, or derived from the response body (e.g. a 503 when the body
-/// reports an out-of-sync condition). Routes default to JSON to preserve the original gateway behavior.
+/// the HTTP status — either fixed, derived from the response body, or shaped via `response_adapter`.
+/// Routes default to JSON to preserve the original gateway behavior.
 pub const ExecCall = struct {
     proc: []const u8,
     args: []const []const u8,
     content_type: ?[]const u8 = null,
     status: u16 = 200,
     status_from_body: ?*const fn (body: []const u8) u16 = null,
+    extra_headers: []const u8 = "",
+    response_adapter: ?*const fn (alloc: std.mem.Allocator, body: []const u8) HttpResponse = null,
 };
 
 /// One HTTP route a domain contributes. `prefix` is the leading path segments to match (e.g.
@@ -228,6 +266,24 @@ fn rangesOverlap(comptime a: Domain, comptime b: Domain) bool {
     if (a.table_id_lo == 0 and a.table_id_hi == 0) return false;
     if (b.table_id_lo == 0 and b.table_id_hi == 0) return false;
     return a.table_id_lo <= b.table_id_hi and b.table_id_lo <= a.table_id_hi;
+}
+
+test "Captures.header and Captures.cookie parse HTTP headers and cookies" {
+    const testing = std.testing;
+    const caps = Captures{
+        .segs = &.{"me"},
+        .query = "a=1&b=two",
+        .method = "POST",
+        .headers = "Host: apexwake.wormdb.dev\r\nOrigin: https://apexwake.wormdb.dev\r\nCookie: theme=dark; aw_refresh=tok_12345; foo=bar",
+        .body = "{\"ok\":true}",
+    };
+    try testing.expectEqualStrings("https://apexwake.wormdb.dev", caps.header("origin").?);
+    try testing.expectEqualStrings("apexwake.wormdb.dev", caps.header("HOST").?);
+    try testing.expect(caps.header("X-Missing") == null);
+    try testing.expectEqualStrings("tok_12345", caps.cookie("aw_refresh").?);
+    try testing.expectEqualStrings("dark", caps.cookie("theme").?);
+    try testing.expect(caps.cookie("missing") == null);
+    try testing.expectEqualStrings("two", caps.param("b").?);
 }
 
 test {

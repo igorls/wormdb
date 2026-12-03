@@ -424,8 +424,9 @@ pub const Gateway = struct {
                 },
                 else => blk: {
                     // Authorization is enforced once, in executor.execute (the unified
-                    // chokepoint). This listener only supplies the decision: enforce with the
-                    // connection's token when auth is on for this listener, else .disabled.
+                    // chokepoint). When auth is required, pass `.enforce`; when auth is
+                    // not required but signing keys are configured, pass `.optional` so
+                    // connections that send `AUTH` expose `ctx.identity()` to domain procs.
                     break :blk executor.execute(.{
                         .allocator = arena_alloc,
                         .store = self.store,
@@ -433,6 +434,8 @@ pub const Gateway = struct {
                         .cluster = self.cluster,
                         .auth = if (self.auth_required)
                             .{ .enforce = if (conn_ctx.auth_state) |*s| s else null }
+                        else if (self.public_keys.len > 0)
+                            .{ .optional = if (conn_ctx.auth_state) |*s| s else null }
                         else
                             .disabled,
                         .auth_mint = self.auth_mint,
@@ -484,52 +487,111 @@ pub const Gateway = struct {
         }
     }
 
+    /// Largest plain-HTTP POST body accepted on domain routes (64 KiB — keeps HTTP DoS-safe).
+    const HTTP_MAX_BODY: usize = 64 * 1024;
+
     /// Handle one HTTP request. Returns true to keep the connection alive.
     fn handleHttpRequest(self: *Gateway, stream: *core.compat.net.Stream, alloc: std.mem.Allocator, request: []const u8) bool {
         const line_end = std.mem.indexOf(u8, request, "\r\n") orelse return false;
         const line = request[0..line_end];
         if (self.metrics) |metrics| metrics.beginGatewayCommand();
         defer if (self.metrics) |metrics| metrics.endGatewayCommand();
-        if (!std.mem.startsWith(u8, line, "GET ")) {
-            const written = writeHttp(stream, 405, "text/plain", "method not allowed");
+
+        const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return false;
+        const method = line[0..sp1];
+        const is_get = std.mem.eql(u8, method, "GET");
+        const is_post = std.mem.eql(u8, method, "POST");
+        const is_head = std.mem.eql(u8, method, "HEAD");
+        if (!is_get and !is_post and !is_head) {
+            const written = writeHttp(stream, 405, "text/plain", "", "method not allowed", false);
             if (written) {
                 if (self.metrics) |metrics| metrics.completeGatewayCommand(false);
             }
             return written;
         }
-        const after = line[4..];
-        const sp = std.mem.indexOfScalar(u8, after, ' ') orelse return false;
-        var path = after[0..sp];
+        const after = line[sp1 + 1 ..];
+        const sp2 = std.mem.indexOfScalar(u8, after, ' ') orelse return false;
+        var path = after[0..sp2];
         var query: []const u8 = "";
         if (std.mem.indexOfScalar(u8, path, '?')) |q| {
             query = path[q + 1 ..]; // domain endpoints take filter/sort/page params here
             path = path[0..q];
         }
 
-        if (self.route(alloc, path, query)) |r| {
-            const written = writeHttp(stream, r.status, r.content_type, r.body);
+        const hdr_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return false;
+        const headers = if (hdr_end > line_end + 2) request[line_end + 2 .. hdr_end] else "";
+        const already_read = request[hdr_end + 4 ..];
+
+        var body: []const u8 = "";
+        if (is_post) {
+            const cl_raw = extractHeaderValue(headers, "Content-Length");
+            const content_len: usize = if (cl_raw) |s|
+                std.fmt.parseInt(usize, s, 10) catch {
+                    _ = writeHttp(stream, 400, "text/plain", "", "bad content-length", false);
+                    return false;
+                }
+            else
+                0;
+            if (content_len > HTTP_MAX_BODY) {
+                _ = writeHttp(stream, 413, "text/plain", "", "payload too large", false);
+                return false;
+            }
+            if (content_len > 0) {
+                if (already_read.len >= content_len) {
+                    body = already_read[0..content_len];
+                } else {
+                    const buf = alloc.alloc(u8, content_len) catch return false;
+                    @memcpy(buf[0..already_read.len], already_read);
+                    if (readExact(stream, buf[already_read.len..]) == null) return false;
+                    body = buf;
+                }
+            }
+        }
+
+        if (self.route(alloc, method, path, query, headers, body)) |r| {
+            const written = writeHttp(stream, r.status, r.content_type, r.extra_headers, r.body, is_head);
             if (written) {
                 if (self.metrics) |metrics| metrics.completeGatewayCommand(r.status < 400);
             }
             return written;
         }
-        const written = writeHttp(stream, 404, "text/plain", "not found");
+        const written = writeHttp(stream, 404, "text/plain", "", "not found", is_head);
         if (written) {
             if (self.metrics) |metrics| metrics.completeGatewayCommand(false);
         }
         return written;
     }
 
+    fn extractHeaderValue(headers: []const u8, name: []const u8) ?[]const u8 {
+        var it = std.mem.splitSequence(u8, headers, "\r\n");
+        while (it.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (asciiEqlIgnoreCase(line[0..colon], name)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
+    }
+
     const RouteResult = struct {
         body: []const u8,
         content_type: []const u8,
+        extra_headers: []const u8 = "",
         status: u16 = 200,
     };
 
     /// Match the request path against the registered domain routes (manifest-contributed). The first
     /// route whose `prefix` segments match wins; its builder maps the remaining path segments + query
     /// to an EXEC call. No domain URLs are hard-coded here — they live in each domain package's manifest.
-    fn route(self: *Gateway, alloc: std.mem.Allocator, path: []const u8, query: []const u8) ?RouteResult {
+    fn route(
+        self: *Gateway,
+        alloc: std.mem.Allocator,
+        method: []const u8,
+        path: []const u8,
+        query: []const u8,
+        headers: []const u8,
+        req_body: []const u8,
+    ) ?RouteResult {
         var segbuf: [16][]const u8 = undefined;
         var n: usize = 0;
         var it = std.mem.tokenizeScalar(u8, path, '/');
@@ -543,13 +605,29 @@ pub const Gateway = struct {
         for (domain_routes) |r| {
             if (r.prefix.len > segs.len) continue;
             if (!segPrefixEql(r.prefix, segs[0..r.prefix.len])) continue;
-            const caps = domain.Captures{ .segs = segs[r.prefix.len..], .query = query };
+            const caps = domain.Captures{
+                .segs = segs[r.prefix.len..],
+                .query = query,
+                .method = method,
+                .headers = headers,
+                .body = req_body,
+            };
             const call = r.build(alloc, &caps) orelse return null;
             const body = self.execProc(alloc, call.proc, call.args) orelse return null;
+            if (call.response_adapter) |adapter| {
+                const shaped = adapter(alloc, body);
+                return .{
+                    .body = shaped.body,
+                    .content_type = shaped.content_type,
+                    .extra_headers = shaped.extra_headers,
+                    .status = shaped.status,
+                };
+            }
             const status = if (call.status_from_body) |f| f(body) else call.status;
             return .{
                 .body = body,
                 .content_type = call.content_type orelse "application/json",
+                .extra_headers = call.extra_headers,
                 .status = status,
             };
         }
@@ -564,16 +642,21 @@ pub const Gateway = struct {
     }
 
     /// Run a procedure through the shared executor; return its `value` payload (or null on error).
-    /// HTTP-GET and JSON-RPC EXEC reach here with no per-connection token (Phase 1), so when this
-    /// listener enforces auth the call passes `.enforce(null)` and the executor rejects it
-    /// (fail-closed). Disable auth on the WS listener to expose a public read-only HTTP/JSON-RPC API.
+    /// HTTP-GET/POST and JSON-RPC EXEC reach here with no per-connection token (Phase 1), so when
+    /// this listener enforces auth the call passes `.enforce(null)` and the executor rejects it
+    /// (fail-closed). Disable auth (or use mixed-mode optional auth) to expose public HTTP routes.
     fn execProc(self: *Gateway, alloc: std.mem.Allocator, proc: []const u8, args: []const []const u8) ?[]const u8 {
         const resp = executor.execute(.{
             .allocator = alloc,
             .store = self.store,
             .event_bus = self.event_bus,
             .cluster = self.cluster,
-            .auth = if (self.auth_required) .{ .enforce = null } else .disabled,
+            .auth = if (self.auth_required)
+                .{ .enforce = null }
+            else if (self.public_keys.len > 0)
+                .{ .optional = null }
+            else
+                .disabled,
             .auth_mint = self.auth_mint,
             .metrics = self.metrics,
         }, .{ .exec = .{ .procedure = proc, .args = args } }) catch return null;
@@ -583,22 +666,46 @@ pub const Gateway = struct {
         };
     }
 
-    fn writeHttp(stream: *core.compat.net.Stream, status: u16, content_type: []const u8, body: []const u8) bool {
+    fn writeHttp(
+        stream: *core.compat.net.Stream,
+        status: u16,
+        content_type: []const u8,
+        extra_headers: []const u8,
+        body: []const u8,
+        head_only: bool,
+    ) bool {
         const reason: []const u8 = switch (status) {
             200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            302 => "Found",
+            303 => "See Other",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            409 => "Conflict",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
             503 => "Service Unavailable",
             else => "OK",
         };
-        var hdr: [256]u8 = undefined;
+        var hdr: [512]u8 = undefined;
         const h = std.fmt.bufPrint(
             &hdr,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n",
             .{ status, reason, content_type, body.len },
         ) catch return false;
         stream.writeAll(h) catch return false;
-        stream.writeAll(body) catch return false;
+        if (extra_headers.len > 0) {
+            stream.writeAll(extra_headers) catch return false;
+        }
+        stream.writeAll("\r\n") catch return false;
+        if (!head_only and body.len > 0) {
+            stream.writeAll(body) catch return false;
+        }
         return true;
     }
 

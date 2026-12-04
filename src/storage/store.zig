@@ -1779,6 +1779,36 @@ pub const Store = struct {
         }
     }
 
+    /// Snapshot the live state and drop the WAL records it covers, in either WAL mode.
+    ///
+    /// Direct mode is `checkpointSync`. With the background WAL writer, writers are not
+    /// stopped: while the snapshot holds every shard lock to copy the state, the log is
+    /// flushed and its length noted (`Wal.flushedLen`). Every record in that prefix is in
+    /// the copy, because a write queues its record and updates the shard under the same
+    /// shard lock. Once the snapshot is durable the prefix is dropped (`Wal.dropPrefix`)
+    /// and whatever was written meanwhile stays in the log.
+    ///
+    /// A failure before the drop leaves the log complete; restart then replays it over
+    /// whichever snapshot is on disk, as after `save` in this mode.
+    pub fn checkpoint(self: *Store) !void {
+        switch (self.config.persistence) {
+            .none => return error.PersistenceDisabled,
+            .snapshot => return self.writeSnapshot(),
+            .full => {
+                const w = &(self.wal orelse return error.WalUnavailable);
+                if (!w.writer_started) return self.checkpointSync();
+
+                // Not taken by writers in this mode: it only keeps checkpoints apart.
+                self.wal_enqueue_mutex.lock();
+                defer self.wal_enqueue_mutex.unlock();
+
+                var sealed: usize = 0;
+                try self.writeSnapshotSealing(&sealed);
+                try w.dropPrefix(sealed);
+            },
+        }
+    }
+
     const MAX_INCREMENTAL_WAL_KEYS: usize = 4096;
 
     const WalVectorTracker = struct {
@@ -2207,6 +2237,12 @@ pub const Store = struct {
     }
 
     fn writeSnapshot(self: *Store) !void {
+        return self.writeSnapshotSealing(null);
+    }
+
+    /// `writeSnapshot`; with `sealed`, also reports the length of the WAL prefix the copied
+    /// state covers (background WAL writer only), taken while every shard is locked.
+    fn writeSnapshotSealing(self: *Store, sealed: ?*usize) !void {
         self.snapshot_mutex.lock();
         defer self.snapshot_mutex.unlock();
 
@@ -2274,6 +2310,11 @@ pub const Store = struct {
                     };
                 }
             }
+
+            // Still under every shard lock: no write is between queueing its record and
+            // updating its shard, so the log up to here is exactly what was just copied.
+            // The WAL writer needs no shard lock, so waiting for it here cannot deadlock.
+            if (sealed) |out| out.* = try self.wal.?.flushedLen();
         }
 
         const temp_snapshot_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{self.config.snapshot_path});
@@ -3889,6 +3930,122 @@ test "flushWal: writes acknowledged after it are on disk while the writer still 
     }
     try testing.expectEqual(@as(usize, 300), sets);
     try testing.expectEqual(@as(usize, 1), deletes);
+}
+
+test "checkpoint with the background writer empties the WAL and the state survives restart" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "ckpt");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    var kbuf: [32]u8 = undefined;
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+        try store.startBackgroundTasks();
+        try testing.expect(store.wal.?.writer_started);
+
+        for (0..500) |i| try store.set(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i}), "before", false);
+        for (0..50) |i| try store.delete(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i * 10}));
+        try testing.expect((try store.walSize()) > 0);
+
+        try store.checkpoint();
+        try testing.expectEqual(@as(usize, 0), try store.walSize());
+        try testing.expectEqual(@as(u64, 0), (try compat.File.stat(store.wal.?.file)).size);
+
+        // Writes after the checkpoint go to the fresh log.
+        for (0..20) |i| try store.set(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i * 10 + 1}), "after", false);
+        try store.set("k:0", "back", false);
+        try store.flushWal();
+        try testing.expect((try store.walSize()) > 0);
+    }
+
+    var reopened = try Store.init(testing.allocator, config);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 451), reopened.count());
+    try testing.expectEqualStrings("back", reopened.get("k:0").?.value);
+    try testing.expectEqualStrings("after", reopened.get("k:11").?.value);
+    try testing.expectEqualStrings("before", reopened.get("k:499").?.value);
+    try testing.expect(reopened.get("k:10") == null);
+}
+
+test "checkpoint alongside writers: every acknowledged write survives restart, the WAL stays small" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "ckpt_mt");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    const n_threads: usize = 4;
+    const rounds: usize = 60;
+    const keys: usize = 24;
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+        try store.startBackgroundTasks();
+
+        const Worker = struct {
+            fn run(s: *Store, tid: usize, failures: *std.atomic.Value(usize)) void {
+                var kbuf: [32]u8 = undefined;
+                var vbuf: [32]u8 = undefined;
+                for (0..rounds) |round| {
+                    for (0..keys) |k| {
+                        const key = std.fmt.bufPrint(&kbuf, "t{d}:k{d}", .{ tid, k }) catch unreachable;
+                        // Every third key is deleted in odd rounds and written back in even ones.
+                        if (k % 3 == 0 and round % 2 == 1) {
+                            s.delete(key) catch {
+                                _ = failures.fetchAdd(1, .monotonic);
+                            };
+                        } else {
+                            const val = std.fmt.bufPrint(&vbuf, "round-{d}", .{round}) catch unreachable;
+                            s.set(key, val, false) catch {
+                                _ = failures.fetchAdd(1, .monotonic);
+                            };
+                        }
+                    }
+                    s.flushWal() catch {
+                        _ = failures.fetchAdd(1, .monotonic);
+                    };
+                }
+            }
+        };
+
+        var failures = std.atomic.Value(usize).init(0);
+        var threads: [n_threads]std.Thread = undefined;
+        for (0..n_threads) |t| threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ &store, t, &failures });
+        for (0..12) |_| try store.checkpoint();
+        for (&threads) |th| th.join();
+        try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+
+        // One more with nobody writing: the log is empty again, however much was written.
+        try store.checkpoint();
+        try testing.expectEqual(@as(usize, 0), try store.walSize());
+    }
+
+    // The last round is odd: every third key is gone, the rest hold the last value.
+    var reopened = try Store.init(testing.allocator, config);
+    defer reopened.deinit();
+    var kbuf: [32]u8 = undefined;
+    var vbuf: [32]u8 = undefined;
+    const final = try std.fmt.bufPrint(&vbuf, "round-{d}", .{rounds - 1});
+    for (0..n_threads) |t| {
+        for (0..keys) |k| {
+            const key = try std.fmt.bufPrint(&kbuf, "t{d}:k{d}", .{ t, k });
+            if (k % 3 == 0) {
+                try testing.expect(reopened.get(key) == null);
+            } else {
+                try testing.expectEqualStrings(final, reopened.get(key).?.value);
+            }
+        }
+    }
+    try testing.expectEqual(n_threads * (keys - keys / 3), reopened.count());
 }
 
 test "Store.save truncates WAL in direct mode" {

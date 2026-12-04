@@ -967,6 +967,24 @@ pub const Store = struct {
         return 0;
     }
 
+    /// Durability barrier: returns once every write this store committed before the call
+    /// is on stable storage, or fails with `error.WalNeedsRecovery`.
+    ///
+    /// With the background WAL writer a write returns when its record is queued. Callers
+    /// that must not acknowledge earlier than the fsync call this before they answer;
+    /// concurrent callers share one fsync. A no-op without a WAL (`persistence != .full`).
+    /// Must not be called with a shard lock held.
+    pub fn flushWal(self: *Store) !void {
+        if (self.wal) |*w| {
+            if (!w.writer_started) {
+                self.wal_enqueue_mutex.lock();
+                defer self.wal_enqueue_mutex.unlock();
+                return w.flush();
+            }
+            return w.flush();
+        }
+    }
+
     /// Iterate all key-value pairs, calling `callback` for each entry.
     /// Locks each shard individually to minimize contention.
     /// Used for anti-entropy sync (full-state dump on peer rejoin).
@@ -3825,6 +3843,52 @@ test "background WAL writer: concurrent SET, DELETE, and save preserve lock orde
     t3.join();
 
     try testing.expect(store.count() >= 16);
+}
+
+fn walTestPaths(tmp_dir: *std.testing.TmpDir, name: []const u8) !struct { wal: []u8, snapshot: []u8 } {
+    const allocator = std.testing.allocator;
+    const dir = try compat.Dir.realPathAlloc(tmp_dir.dir, allocator, ".");
+    defer allocator.free(dir);
+    const wal = try std.fmt.allocPrint(allocator, "{s}/{s}.wal", .{ dir, name });
+    errdefer allocator.free(wal);
+    return .{ .wal = wal, .snapshot = try std.fmt.allocPrint(allocator, "{s}/{s}.snapshot", .{ dir, name }) };
+}
+
+test "flushWal: writes acknowledged after it are on disk while the writer still runs" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "flush");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    try store.startBackgroundTasks();
+
+    var kbuf: [32]u8 = undefined;
+    for (0..300) |i| try store.set(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i}), "value", false);
+    try store.delete("k:7");
+    try store.flushWal();
+
+    // A second handle on the log, no shutdown first: what a crash right now would replay.
+    var reader = try Wal.init(testing.allocator, paths.wal, false);
+    defer reader.deinit();
+    var iter = reader.iterator();
+    var sets: usize = 0;
+    var deletes: usize = 0;
+    while (try iter.next()) |rec| {
+        defer iter.deinitRecord(rec);
+        switch (rec) {
+            .set => sets += 1,
+            .delete => deletes += 1,
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 300), sets);
+    try testing.expectEqual(@as(usize, 1), deletes);
 }
 
 test "Store.save truncates WAL in direct mode" {

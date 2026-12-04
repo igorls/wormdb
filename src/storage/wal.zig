@@ -46,6 +46,17 @@ pub const Wal = struct {
     /// replay. Store serializes these fields with wal_enqueue_mutex.
     sync_failed: bool = false,
     fail_sync_for_test: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    /// Latched by the background writer when a write or fsync of the log fails. What reached
+    /// disk is then unknown, so nothing more is appended: `flush` reports the failure to every
+    /// waiter and later commits are refused, the same fence `sync_failed` is for direct writes.
+    writer_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the background writer has left its loop; nothing is settled after that.
+    writer_done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// `flush` callers parked on `settled_futex`; the writer skips the wake when there are none.
+    flush_waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    settled_futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fail_writer_for_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void =
+        if (@import("builtin").is_test) std.atomic.Value(bool).init(false) else {},
 
     /// Number of independent WAL byte-ring lanes (power of two).
     pub const WAL_LANES: usize = 32;
@@ -73,6 +84,9 @@ pub const Wal = struct {
         tail: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         cached_head: usize = 0,
         bytes_enqueued: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        /// Oversized records published on this lane, counted after `large_pending` is stored.
+        /// They do not move `tail`, so `flush` tracks them by count (`settled_large`).
+        large_published: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         /// Pointer to an oversized (>LANE_MAX_INLINE) heap-owned record waiting for the consumer.
         /// Uses 32-bit pointer atomics on wasm32 (narrow-atomics safe).
         large_pending: std.atomic.Value(?[*]u8) = std.atomic.Value(?[*]u8).init(null),
@@ -82,6 +96,11 @@ pub const Wal = struct {
         head: std.atomic.Value(usize) align(64) = std.atomic.Value(usize).init(0),
         producer_parked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         producer_futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        /// How far this lane's records have a known outcome (fsynced, or lost to the failure
+        /// latched in `writer_failed`): a `tail` position for ring records and a
+        /// `large_published` count for oversized ones. Advanced once per batch.
+        settled_tail: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        settled_large: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     };
 
     const RecordHeader = extern struct {
@@ -216,11 +235,77 @@ pub const Wal = struct {
     pub fn sync(self: *Wal) !void {
         if (self.sync_failed) return error.WalNeedsRecovery;
         if (self.writer_started) {
+            if (self.writer_failed.load(.acquire)) return error.WalNeedsRecovery;
             self.sync_requested.store(true, .seq_cst);
             self.wakeConsumerIfParked();
             return;
         }
         try compat.File.sync(self.file);
+    }
+
+    /// Durability barrier: returns once every record committed before the call is on stable
+    /// storage, or fails with `error.WalNeedsRecovery` if the log could not be written.
+    ///
+    /// With the background writer, a commit returns as soon as its record is queued; this is
+    /// how a caller that must not acknowledge before the fsync waits for it. The wait ends
+    /// with the batch that carries the caller's records, so concurrent callers share one fsync.
+    /// In direct mode every `sync_writes` append has fsynced already; without `sync_writes`
+    /// this fsyncs the file. Direct-mode callers serialize it like any other file access
+    /// (`Store.wal_enqueue_mutex`).
+    pub fn flush(self: *Wal) !void {
+        if (!self.writer_started) {
+            if (self.sync_failed) return error.WalNeedsRecovery;
+            if (!self.sync_writes) try compat.File.sync(self.file);
+            return;
+        }
+
+        // The caller's commits have returned, so each lane's position as of now is at or past
+        // everything the caller wrote there.
+        var mine: Mark = undefined;
+        for (&self.lanes, 0..) |*lane, i| {
+            mine.tails[i] = lane.tail.load(.acquire);
+            mine.larges[i] = lane.large_published.load(.acquire);
+        }
+
+        if (!self.settledThrough(&mine)) {
+            _ = self.flush_waiters.fetchAdd(1, .seq_cst);
+            defer _ = self.flush_waiters.fetchSub(1, .seq_cst);
+            while (true) {
+                // Dekker handshake with `settleLanes`: it stores the settled marks, then reads
+                // `flush_waiters`; this side has published `flush_waiters`, then reads the marks.
+                const seen = self.settled_futex.load(.seq_cst);
+                if (self.settledThrough(&mine)) break;
+                if (self.writer_done.load(.seq_cst)) {
+                    if (self.settledThrough(&mine)) break;
+                    return error.WalNeedsRecovery;
+                }
+                // An oversized record is counted just after it becomes visible, so the batch
+                // that wrote it may have settled one short. The next sweep catches up.
+                self.wakeConsumerIfParked();
+                compat.Futex.timedWait(&self.settled_futex, seen, 1_000_000);
+            }
+        }
+        if (self.writer_failed.load(.seq_cst)) return error.WalNeedsRecovery;
+    }
+
+    /// Per-lane positions a `flush` caller waits for.
+    const Mark = struct {
+        tails: [WAL_LANES]usize,
+        larges: [WAL_LANES]usize,
+    };
+
+    fn settledThrough(self: *Wal, mark: *const Mark) bool {
+        for (&self.lanes, 0..) |*lane, i| {
+            if (behind(lane.settled_tail.load(.seq_cst), mark.tails[i])) return false;
+            if (behind(lane.settled_large.load(.seq_cst), mark.larges[i])) return false;
+        }
+        return true;
+    }
+
+    /// True when `have` has not reached `want`. Both only grow (wrapping), far less than half
+    /// the range apart.
+    inline fn behind(have: usize, want: usize) bool {
+        return @as(isize, @bitCast(have -% want)) < 0;
     }
 
     inline fn wakeConsumerIfParked(self: *Wal) void {
@@ -239,6 +324,7 @@ pub const Wal = struct {
     /// - In direct mode: writes directly to `self.file` with zero heap allocation.
     pub fn commitRecordBytesForLane(self: *Wal, lane_key: usize, record: []const u8) !void {
         if (self.writer_started) {
+            if (self.writer_failed.load(.acquire)) return error.WalNeedsRecovery;
             const lane = &self.lanes[lane_key & WAL_LANE_MASK];
             if (record.len <= LANE_MAX_INLINE) {
                 self.enqueueInlineBlocking(lane, record);
@@ -255,6 +341,7 @@ pub const Wal = struct {
     /// Takes ownership of `record` on success; on error, caller still owns `record` and must free it.
     pub fn commitSerializedRecord(self: *Wal, record: []u8) !void {
         if (self.writer_started) {
+            if (self.writer_failed.load(.acquire)) return error.WalNeedsRecovery;
             const lane = &self.lanes[0];
             if (record.len <= LANE_MAX_INLINE) {
                 self.enqueueInlineBlocking(lane, record);
@@ -596,6 +683,8 @@ pub const Wal = struct {
                 lane.large_pending_len = owned.len;
                 lane.bytes_enqueued.store(lane.bytes_enqueued.load(.monotonic) + owned.len, .monotonic);
                 lane.large_pending.store(owned.ptr, .seq_cst);
+                // After the pointer: a cut that reads this count has the record in reach.
+                lane.large_published.store(lane.large_published.load(.monotonic) +% 1, .release);
                 lane.mutex.unlock();
                 self.wakeConsumerIfParked();
                 return;
@@ -636,18 +725,62 @@ pub const Wal = struct {
         const stage = self.writer_stage;
         if (data.len >= stage.len) {
             if (stage_pos.* > 0) {
-                compat.File.writeAll(self.file, stage[0..stage_pos.*]) catch {};
+                self.writerWrite(stage[0..stage_pos.*]);
                 stage_pos.* = 0;
             }
-            compat.File.writeAll(self.file, data) catch {};
+            self.writerWrite(data);
             return;
         }
         if (stage_pos.* + data.len > stage.len) {
-            compat.File.writeAll(self.file, stage[0..stage_pos.*]) catch {};
+            self.writerWrite(stage[0..stage_pos.*]);
             stage_pos.* = 0;
         }
         @memcpy(stage[stage_pos.* .. stage_pos.* + data.len], data);
         stage_pos.* += data.len;
+    }
+
+    /// Background writer only: append to the log file. After a failure nothing more is
+    /// written, because bytes appended behind a hole would replay as if the hole were not there.
+    fn writerWrite(self: *Wal, data: []const u8) void {
+        if (self.writer_failed.load(.monotonic)) return;
+        compat.File.writeAll(self.file, data) catch |e| self.failWriter("write", e);
+    }
+
+    /// Background writer only: fsync the log file.
+    fn writerSync(self: *Wal) void {
+        if (self.writer_failed.load(.monotonic)) return;
+        if (@import("builtin").is_test) {
+            if (self.fail_writer_for_test.load(.acquire)) return self.failWriter("fsync", error.InjectedSyncFailure);
+        }
+        compat.File.sync(self.file) catch |e| self.failWriter("fsync", e);
+    }
+
+    fn failWriter(self: *Wal, what: []const u8, e: anyerror) void {
+        self.writer_failed.store(true, .seq_cst);
+        // The test runner counts an error log as a failed test.
+        if (!@import("builtin").is_test) {
+            std.log.err("WAL: background {s} failed ({s}); refusing further writes until restart", .{ what, @errorName(e) });
+        }
+    }
+
+    /// Background writer only: everything in `cut` now has a known outcome. Publishes that
+    /// per lane and wakes the `flush` callers waiting for it.
+    fn settleLanes(self: *Wal, cut: *const LaneCut) void {
+        var advanced = false;
+        for (&self.lanes, 0..) |*lane, i| {
+            if (lane.settled_tail.load(.monotonic) != cut.tails[i]) {
+                lane.settled_tail.store(cut.tails[i], .seq_cst);
+                advanced = true;
+            }
+            if (lane.settled_large.load(.monotonic) != cut.large_published[i]) {
+                lane.settled_large.store(cut.large_published[i], .seq_cst);
+                advanced = true;
+            }
+        }
+        if (advanced and self.flush_waiters.load(.seq_cst) != 0) {
+            _ = self.settled_futex.fetchAdd(1, .seq_cst);
+            compat.Futex.wake(&self.settled_futex, std.math.maxInt(u32));
+        }
     }
 
     /// What the background writer will drain in one batch: every lane's published tail
@@ -655,6 +788,9 @@ pub const Wal = struct {
     const LaneCut = struct {
         tails: [WAL_LANES]usize,
         larges: [WAL_LANES]?[*]u8,
+        /// Per lane, a count of oversized records that are all at or before `larges`
+        /// (possibly one fewer than are). Not part of the cut's identity.
+        large_published: [WAL_LANES]usize,
 
         fn eql(a: *const LaneCut, b: *const LaneCut) bool {
             return std.mem.eql(usize, &a.tails, &b.tails) and std.mem.eql(?[*]u8, &a.larges, &b.larges);
@@ -663,6 +799,10 @@ pub const Wal = struct {
 
     fn collectLanes(self: *Wal, cut: *LaneCut) void {
         for (&self.lanes, 0..) |*lane, i| {
+            // Read before the pointer: a producer counts an oversized record only after
+            // publishing it, so every record counted here is the one read below or an earlier,
+            // already written one.
+            cut.large_published[i] = lane.large_published.load(.acquire);
             cut.tails[i] = lane.tail.load(.seq_cst);
             cut.larges[i] = lane.large_pending.load(.seq_cst);
         }
@@ -731,11 +871,11 @@ pub const Wal = struct {
                     if (cut.larges[i]) |ptr| {
                         // Flush staged bytes first so any earlier ring records from this lane hit disk first.
                         if (stage_pos > 0) {
-                            compat.File.writeAll(self.file, stage[0..stage_pos]) catch {};
+                            self.writerWrite(stage[0..stage_pos]);
                             stage_pos = 0;
                         }
                         const len = lane.large_pending_len;
-                        compat.File.writeAll(self.file, ptr[0..len]) catch {};
+                        self.writerWrite(ptr[0..len]);
                         self.allocator.free(ptr[0..len]);
                         lane.large_pending_len = 0;
                         lane.large_pending.store(null, .seq_cst);
@@ -746,19 +886,23 @@ pub const Wal = struct {
                 encodeBatchMarker(&marker, .batch_commit, batch_bytes);
                 self.stageAppend(&stage_pos, &marker);
                 if (stage_pos > 0) {
-                    compat.File.writeAll(self.file, stage[0..stage_pos]) catch {};
+                    self.writerWrite(stage[0..stage_pos]);
                 }
                 _ = self.wal_bytes.fetchAdd(2 * BATCH_MARKER_LEN, .monotonic);
                 self.write_count += 1;
                 // Single fsync for the entire multi-lane batch — group commit durability.
-                if (self.sync_writes) {
-                    compat.File.sync(self.file) catch {};
-                }
+                if (self.sync_writes) self.writerSync();
+                // Only now is the batch's fate known; `flush` callers wait for exactly this.
+                self.settleLanes(&cut);
                 continue;
             }
 
+            // Nothing to write, but an oversized record's count may have arrived after the
+            // batch that wrote it settled.
+            self.settleLanes(&cut);
+
             if (self.sync_requested.swap(false, .acq_rel)) {
-                compat.File.sync(self.file) catch {};
+                self.writerSync();
                 continue;
             }
 
@@ -773,7 +917,10 @@ pub const Wal = struct {
         }
 
         // Final durability point on shutdown.
-        compat.File.sync(self.file) catch {};
+        self.writerSync();
+        self.writer_done.store(true, .seq_cst);
+        _ = self.settled_futex.fetchAdd(1, .seq_cst);
+        compat.Futex.wake(&self.settled_futex, std.math.maxInt(u32));
     }
 
     /// Encode a batch marker record: a normal record header plus the batch body length.
@@ -1416,6 +1563,181 @@ test "sharded bg-WAL preserves strict FIFO ordering across inline and >64 KiB ov
     try testing.expectEqualStrings("same_key", r5.delete);
 
     try testing.expect((try iter.next()) == null);
+}
+
+/// Records a reader finds in `path` right now, without the writer being stopped first:
+/// what a crash at this instant would leave to replay.
+fn replayableRecords(allocator: std.mem.Allocator, path: []const u8) !usize {
+    var reader = try Wal.init(allocator, path, false);
+    defer reader.deinit();
+    var iter = reader.iterator();
+    var n: usize = 0;
+    while (try iter.next()) |rec| {
+        iter.deinitRecord(rec);
+        n += 1;
+    }
+    return n;
+}
+
+fn flushTestLog(tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
+    const allocator = std.testing.allocator;
+    const dir = try compat.Dir.realPathAlloc(tmp.dir, allocator, ".");
+    defer allocator.free(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, name });
+    errdefer allocator.free(path);
+    const created = try compat.Dir.createFile(compat.cwd(), path, .{});
+    compat.File.close(created);
+    return path;
+}
+
+test "flush returns once the caller's ring and oversized records are in a committed batch" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try flushTestLog(&tmp, "flush.wal");
+    defer allocator.free(file);
+
+    var wal = try Wal.init(allocator, file, true);
+    defer wal.deinit();
+    try wal.startBackground();
+
+    const flags = EntryFlags{ .is_worm = false, .is_deleted = false };
+    const big_value = try allocator.alloc(u8, Wal.LANE_MAX_INLINE);
+    defer allocator.free(big_value);
+    @memset(big_value, 'x');
+    const big_buf = try allocator.alloc(u8, Wal.setRecordSize(3, big_value.len));
+    defer allocator.free(big_buf);
+
+    var written: usize = 0;
+    for (0..40) |round| {
+        for (0..7) |j| {
+            var key_buf: [32]u8 = undefined;
+            var rec_buf: [128]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "r{d}:k{d}", .{ round, j });
+            const rec = Wal.encodeSetRecord(&rec_buf, key, "value", flags, @intCast(round));
+            try wal.commitRecordBytesForLane(round * 7 + j, rec);
+            written += 1;
+        }
+        if (round % 8 == 7) {
+            const rec = Wal.encodeSetRecord(big_buf, "big", big_value, flags, @intCast(round));
+            try testing.expect(rec.len > Wal.LANE_MAX_INLINE);
+            try wal.commitRecordBytesForLane(round, rec);
+            written += 1;
+        }
+        try wal.flush();
+        // The writer is still running and nobody slept: this is what flush promised.
+        try testing.expectEqual(written, try replayableRecords(allocator, file));
+    }
+
+    // Nothing new to wait for: returns at once.
+    try wal.flush();
+}
+
+test "concurrent flush callers share batches and none is left waiting" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try flushTestLog(&tmp, "flush_mt.wal");
+    defer allocator.free(file);
+
+    var wal = try Wal.init(allocator, file, true);
+    defer wal.deinit();
+    try wal.startBackground();
+
+    const n_threads: usize = 8;
+    const ops: usize = 60;
+    const Worker = struct {
+        fn run(w: *Wal, tid: usize, failures: *std.atomic.Value(usize)) void {
+            const flags = EntryFlags{ .is_worm = false, .is_deleted = false };
+            var key_buf: [32]u8 = undefined;
+            var rec_buf: [128]u8 = undefined;
+            for (0..ops) |seq| {
+                const key = std.fmt.bufPrint(&key_buf, "t{d}:k{d}", .{ tid, seq }) catch unreachable;
+                const rec = Wal.encodeSetRecord(&rec_buf, key, "value", flags, @intCast(seq));
+                w.commitRecordBytesForLane(tid * 5 + seq, rec) catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                w.flush() catch {
+                    _ = failures.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+    };
+
+    var failures = std.atomic.Value(usize).init(0);
+    var threads: [n_threads]std.Thread = undefined;
+    for (0..n_threads) |t| threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ &wal, t, &failures });
+    for (&threads) |th| th.join();
+
+    try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+    try testing.expectEqual(n_threads * ops, try replayableRecords(allocator, file));
+    // One fsync per batch, and batches carry several callers' records.
+    try testing.expect(wal.write_count <= n_threads * ops);
+}
+
+test "a failed background fsync fails flush and fences later commits" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try flushTestLog(&tmp, "flush_fail.wal");
+    defer allocator.free(file);
+
+    var wal = try Wal.init(allocator, file, true);
+    defer wal.deinit();
+    try wal.startBackground();
+
+    const flags = EntryFlags{ .is_worm = false, .is_deleted = false };
+    var rec_buf: [128]u8 = undefined;
+    const rec = Wal.encodeSetRecord(&rec_buf, "k", "v", flags, 1);
+
+    try wal.commitRecordBytesForLane(0, rec);
+    try wal.flush();
+
+    // The commit itself only queues the record, so it still succeeds; the barrier is where
+    // the caller learns the record did not make it.
+    wal.fail_writer_for_test.store(true, .release);
+    try wal.commitRecordBytesForLane(0, rec);
+    try testing.expectError(error.WalNeedsRecovery, wal.flush());
+    wal.fail_writer_for_test.store(false, .release);
+
+    // The failure is latched: what is on disk no longer matches what was acknowledged.
+    try testing.expect(wal.writer_failed.load(.acquire));
+    try testing.expectError(error.WalNeedsRecovery, wal.commitRecordBytesForLane(0, rec));
+    try testing.expectError(error.WalNeedsRecovery, wal.appendDelete("k"));
+    try testing.expectError(error.WalNeedsRecovery, wal.sync());
+    try testing.expectError(error.WalNeedsRecovery, wal.flush());
+}
+
+test "flush in direct mode fsyncs an unsynced log and reports a latched failure" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try flushTestLog(&tmp, "flush_direct.wal");
+    defer allocator.free(file);
+
+    {
+        var wal = try Wal.init(allocator, file, false);
+        defer wal.deinit();
+        try wal.appendDelete("k");
+        try wal.flush();
+        try testing.expectEqual(@as(usize, 1), try replayableRecords(allocator, file));
+    }
+
+    var wal = try Wal.init(allocator, file, true);
+    defer wal.deinit();
+    try wal.flush();
+    wal.fail_sync_for_test = true;
+    try testing.expectError(error.InjectedSyncFailure, wal.appendDelete("k2"));
+    wal.fail_sync_for_test = false;
+    try testing.expectError(error.WalNeedsRecovery, wal.flush());
 }
 
 /// Builds raw log bytes for the batch-marker tests.

@@ -392,6 +392,20 @@ pub const Ctx = struct {
         }
     }
 
+    /// Wait until every durable write made so far (`setDurable`, `deleteDurable`, ...) is on
+    /// stable storage. A procedure whose reply acknowledges those writes calls this last:
+    /// with the background WAL writer a durable write returns once its record is queued,
+    /// and the fsync follows. Concurrent procedures share one fsync.
+    ///
+    /// Held shard locks are released for the wait and re-acquired after it. Fails with
+    /// `error.WalNeedsRecovery` if the log could not be written.
+    pub fn flushDurable(self: *Ctx) !void {
+        const held = self.saveAndReleaseAllHeldShards();
+        defer self.reacquireAllHeldShards(held);
+
+        try self.store.flushWal();
+    }
+
     /// Set a key to an integer value. Uses internal scratch buffer.
     pub fn setInt(self: *Ctx, key: []const u8, val: anytype) void {
         const str = std.fmt.bufPrint(&self.int_buf, "{d}", .{val}) catch return;

@@ -212,7 +212,7 @@ pub const Wal = struct {
 
         self.writer_running.store(true, .seq_cst);
         errdefer self.writer_running.store(false, .seq_cst);
-        self.writer_thread = try std.Thread.spawn(.{}, writerLoop, .{self});
+        self.writer_thread = try std.Thread.spawn(compat.thread_start, writerLoop, .{self});
         self.writer_started = true;
     }
 

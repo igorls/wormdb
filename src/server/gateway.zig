@@ -157,7 +157,7 @@ pub const Gateway = struct {
     /// Run the gateway on a dedicated thread. Call from main after server start.
     pub fn start(self: *Gateway) !std.Thread {
         if (self.max_connections == 0 or self.timeout_ms == 0) return error.InvalidConnectionLimits;
-        return try std.Thread.spawn(.{}, runLoop, .{self});
+        return try std.Thread.spawn(core.compat.thread_start, runLoop, .{self});
     }
 
     fn runLoop(self: *Gateway) void {
@@ -219,7 +219,7 @@ pub const Gateway = struct {
             }
             // Spawn a thread per connection — simple and sufficient for browser clients.
             // Browser connections are long-lived and few in number compared to TCP backend traffic.
-            const thread = std.Thread.spawn(.{}, handleConnection, .{ self, conn, ip_key }) catch |err| {
+            const thread = std.Thread.spawn(core.compat.thread_start, handleConnection, .{ self, conn, ip_key }) catch |err| {
                 std.log.warn("Gateway: spawn thread failed: {}", .{err});
                 if (ip_key) |key| self.ip_limiter.release(key);
                 conn.stream.close();

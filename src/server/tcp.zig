@@ -234,7 +234,7 @@ pub const Server = struct {
                 .epoll_fd = epoll_fd,
                 .wake_fd = wake_fd,
             };
-            self.thread = try std.Thread.spawn(.{}, reactorLoop, .{self});
+            self.thread = try std.Thread.spawn(core.compat.thread_start, reactorLoop, .{self});
             return self;
         }
 
@@ -940,7 +940,7 @@ pub const Server = struct {
 
         self.workers = try self.allocator.alloc(std.Thread, num_workers);
         for (self.workers) |*w| {
-            w.* = try std.Thread.spawn(.{}, workerLoop, .{self});
+            w.* = try std.Thread.spawn(core.compat.thread_start, workerLoop, .{self});
         }
 
         std.log.info("WormDB listening on {s}:{d} ({d} workers)", .{ self.config.bind_address, bound_port, num_workers });

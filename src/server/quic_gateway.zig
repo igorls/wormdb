@@ -92,7 +92,7 @@ pub const QuicGateway = struct {
 
     /// Start the QUIC gateway. Returns the listener thread.
     pub fn start(self: *QuicGateway) !std.Thread {
-        return try std.Thread.spawn(.{}, runLoop, .{self});
+        return try std.Thread.spawn(core.compat.thread_start, runLoop, .{self});
     }
 
     fn runLoop(self: *QuicGateway) void {

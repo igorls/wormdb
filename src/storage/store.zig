@@ -107,6 +107,10 @@ pub const Store = struct {
     /// one-shot reclaim loses on deleted/superseded entries (which just go
     /// unused until restart).
     snapshot_arena: std.heap.ArenaAllocator,
+    /// The key-value section of the snapshot this store was loaded from, as it is
+    /// on disk. The key and value of every snapshot-loaded entry are slices of it,
+    /// so loading copies each byte once, straight from the file to where it stays.
+    snapshot_bytes: []u8 = &.{},
     /// Optional HNSW registry back-reference. Attached by main.zig after
     /// both objects exist; snapshot write/load use it when present.
     vector_registry: ?*NamespaceRegistry = null,
@@ -336,6 +340,8 @@ pub const Store = struct {
             shard.data.deinit(self.allocator);
         }
         self.snapshot_arena.deinit();
+        if (self.snapshot_bytes.len > 0) self.allocator.free(self.snapshot_bytes);
+        self.snapshot_bytes = &.{};
         self.seq_hints = @splat(.{});
     }
 
@@ -2331,7 +2337,7 @@ pub const Store = struct {
 
         var writer = BufferedFileWriter{
             .file = snapshot_file,
-            .buf = try self.allocator.alloc(u8, SNAPSHOT_READ_BUF_SIZE),
+            .buf = try self.allocator.alloc(u8, SNAPSHOT_WRITE_BUF_SIZE),
         };
         defer self.allocator.free(writer.buf);
 
@@ -2378,7 +2384,9 @@ pub const Store = struct {
         try compat.Dir.syncParent(core.compat.cwd(), self.config.snapshot_path);
     }
 
-    /// Buffered counterpart to BufferedFileReader for the snapshot write path.
+    const SNAPSHOT_WRITE_BUF_SIZE: usize = 4 << 20;
+
+    /// Buffered writer for the snapshot write path.
     /// Exposes `.writeAll`, so the registry/HNSW serializers (which take
     /// `anytype` writers) stream through the same buffer. Callers must
     /// `flush()` before sync/close.
@@ -2406,86 +2414,121 @@ pub const Store = struct {
         }
     };
 
-    /// Buffered sequential reader over an `std.Io.File`. Snapshot load parses
-    /// six fields per entry; reading each straight from the file costs a kernel
-    /// round-trip per field (tens of millions of syscalls on a multi-million-key
-    /// snapshot — that, not disk bandwidth, dominated load time). Amortize them
-    /// through one big buffer. Exposes the same `.readAll` contract as
-    /// FileWriter's read twin, so the HNSW trailer consumes the tail through the
-    /// same buffer (the raw file position has read ahead once buffering starts,
-    /// so the file must not be read directly afterwards).
-    const BufferedFileReader = struct {
-        file: std.Io.File,
-        buf: []u8,
-        start: usize = 0,
-        end: usize = 0,
+    /// Sequential reader over bytes already in memory, with the `.readAll` contract
+    /// the HNSW trailer is read through.
+    const SliceReader = struct {
+        bytes: []const u8,
 
-        pub fn readAll(self: *@This(), dest: []u8) !usize {
-            var total: usize = 0;
-            while (total < dest.len) {
-                const avail = self.end - self.start;
-                if (avail == 0) {
-                    // Requests at/above one buffer go straight to the file once
-                    // the buffer is drained — no point double-copying.
-                    if (dest.len - total >= self.buf.len) {
-                        return total + try compat.File.readAll(self.file, dest[total..]);
-                    }
-                    self.start = 0;
-                    self.end = try compat.File.readAll(self.file, self.buf);
-                    if (self.end == 0) break; // EOF
-                    continue;
-                }
-                const n = @min(avail, dest.len - total);
-                @memcpy(dest[total..][0..n], self.buf[self.start..][0..n]);
-                self.start += n;
-                total += n;
-            }
-            return total;
+        pub fn readAll(self: *@This(), dest: []u8) error{}!usize {
+            const n = @min(dest.len, self.bytes.len);
+            @memcpy(dest[0..n], self.bytes[0..n]);
+            self.bytes = self.bytes[n..];
+            return n;
         }
     };
 
-    const SNAPSHOT_READ_BUF_SIZE: usize = 4 << 20;
+    /// A snapshot at least this large is read by several threads at once.
+    const SNAPSHOT_PARALLEL_READ_MIN: usize = 32 << 20;
+    const SNAPSHOT_READ_THREADS: usize = 8;
+
+    /// One thread's share of `readFileInto`.
+    const SliceRead = struct {
+        path: []const u8,
+        dest: []u8,
+        offset: u64,
+        failed: ?anyerror = null,
+
+        fn run(self: *SliceRead) void {
+            self.read() catch |err| {
+                self.failed = err;
+            };
+        }
+
+        fn read(self: *SliceRead) !void {
+            // A handle of its own: reads through one synchronous handle wait for each other.
+            const file = try compat.Dir.openFile(core.compat.cwd(), self.path, .{ .mode = .read_only });
+            defer compat.File.close(file);
+            if (try file.readPositionalAll(core.compat.io(), self.dest, self.offset) != self.dest.len) {
+                return error.Corruption;
+            }
+        }
+    };
+
+    /// Fill `dest` with the first `dest.len` bytes of the file at `path`. From
+    /// `parallel_min` bytes up the file is read in equal slices by up to
+    /// `SNAPSHOT_READ_THREADS` threads: bringing a file that is already in the
+    /// page cache into fresh memory is bound by one core's copy and page-fault
+    /// rate, and several cores do it several times faster.
+    fn readFileInto(path: []const u8, dest: []u8, parallel_min: usize) !void {
+        const builtin = @import("builtin");
+        var slices: [SNAPSHOT_READ_THREADS]SliceRead = undefined;
+        var threads: [SNAPSHOT_READ_THREADS]?std.Thread = @splat(null);
+        var readers: usize = 1;
+        if (!builtin.single_threaded and dest.len >= parallel_min) {
+            const cpus = std.Thread.getCpuCount() catch 1;
+            readers = @max(1, @min(SNAPSHOT_READ_THREADS, cpus, dest.len));
+        }
+        const step = dest.len / readers;
+        for (slices[0..readers], 0..) |*slice, i| {
+            const lo = i * step;
+            const hi = if (i + 1 == readers) dest.len else lo + step;
+            slice.* = .{ .path = path, .dest = dest[lo..hi], .offset = lo };
+        }
+        // The last slice is this thread's; one whose thread cannot be started is too.
+        if (!builtin.single_threaded) {
+            for (slices[0 .. readers - 1], threads[0 .. readers - 1]) |*slice, *thread| {
+                thread.* = std.Thread.spawn(compat.thread_start, SliceRead.run, .{slice}) catch null;
+            }
+        }
+        for (slices[0..readers], threads[0..readers]) |*slice, thread| {
+            if (thread == null) slice.run();
+        }
+        if (!builtin.single_threaded) {
+            for (threads[0..readers]) |thread| {
+                if (thread) |t| t.join();
+            }
+        }
+        for (slices[0..readers]) |*slice| {
+            if (slice.failed) |err| return err;
+        }
+    }
 
     fn loadSnapshot(self: *Store) !void {
         const snapshot_file = compat.Dir.openFile(core.compat.cwd(), self.config.snapshot_path, .{ .mode = .read_only }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        defer compat.File.close(snapshot_file);
-
-        const stat = try compat.File.stat(snapshot_file);
+        const stat = stat: {
+            defer compat.File.close(snapshot_file);
+            break :stat try compat.File.stat(snapshot_file);
+        };
         if (stat.size == 0) {
             return;
         }
+        const size = std.math.cast(usize, stat.size) orelse return error.OutOfMemory;
 
-        var reader = BufferedFileReader{
-            .file = snapshot_file,
-            .buf = try self.allocator.alloc(u8, SNAPSHOT_READ_BUF_SIZE),
-        };
-        defer self.allocator.free(reader.buf);
+        // The whole file in one piece, read once: entries point into it instead of
+        // each key and value being copied out of a read buffer a second time.
+        const bytes = try self.allocator.alloc(u8, size);
+        self.snapshot_bytes = bytes;
+        errdefer {
+            self.allocator.free(self.snapshot_bytes);
+            self.snapshot_bytes = &.{};
+        }
+        try readFileInto(self.config.snapshot_path, bytes, SNAPSHOT_PARALLEL_READ_MIN);
 
-        var magic_buf: [SNAPSHOT_MAGIC.len]u8 = undefined;
-        if (try reader.readAll(magic_buf[0..]) != magic_buf.len) {
+        const HEADER_LEN = SNAPSHOT_MAGIC.len + 4 + 8;
+        if (bytes.len < HEADER_LEN) {
             return error.Corruption;
         }
-        if (!std.mem.eql(u8, magic_buf[0..], SNAPSHOT_MAGIC)) {
+        if (!std.mem.eql(u8, bytes[0..SNAPSHOT_MAGIC.len], SNAPSHOT_MAGIC)) {
             return error.Corruption;
         }
-
-        var version_buf: [4]u8 = undefined;
-        if (try reader.readAll(version_buf[0..4]) != version_buf.len) {
-            return error.Corruption;
-        }
-        const version = std.mem.readInt(u32, version_buf[0..4], .little);
+        const version = std.mem.readInt(u32, bytes[SNAPSHOT_MAGIC.len..][0..4], .little);
         if (version != 1 and version != 2) {
             return error.Corruption;
         }
-
-        var count_buf: [8]u8 = undefined;
-        if (try reader.readAll(count_buf[0..8]) != count_buf.len) {
-            return error.Corruption;
-        }
-        const entry_count = std.mem.readInt(u64, count_buf[0..8], .little);
+        const entry_count = std.mem.readInt(u64, bytes[SNAPSHOT_MAGIC.len + 4 ..][0..8], .little);
         // Every entry takes ≥17 header bytes on disk — a count beyond that is
         // a corrupt header, and it must not reach the presize @intCast below.
         if (entry_count > stat.size / 17) {
@@ -2501,41 +2544,40 @@ pub const Store = struct {
             try shard.data.ensureTotalCapacity(self.allocator, per_shard);
         }
 
-        // All snapshot entries (key, value, Entry struct) come from the bump
-        // arena: one pointer increment instead of three allocator round-trips
-        // per entry, reclaimed wholesale at store deinit (see `snapshot_arena`).
-        const arena = self.snapshot_arena.allocator();
+        // Entry structs come from the bump arena in one block; keys and values
+        // stay where they were read. Both are flagged `arena_owned`: reclaimed
+        // wholesale at store deinit, never one by one.
+        const entries = try self.snapshot_arena.allocator().alloc(Entry, @intCast(entry_count));
 
-        var i: u64 = 0;
-        while (i < entry_count) : (i += 1) {
+        var at: usize = HEADER_LEN;
+        for (entries, 0..) |*entry, i| {
             if (i > 0 and i % 500_000 == 0) {
                 std.log.info("Snapshot load progress: {d}/{d} entries loaded...", .{ i, entry_count });
             }
-            // Fixed-size entry header in one read: key_len u32 | value_len u32
-            // | flags u8 | timestamp u64.
-            var header_buf: [17]u8 = undefined;
-            if (try reader.readAll(header_buf[0..]) != header_buf.len) {
+            // Fixed-size entry header: key_len u32 | value_len u32 | flags u8
+            // | timestamp u64.
+            if (bytes.len - at < 17) {
                 return error.Corruption;
             }
-            const key_len: usize = @intCast(std.mem.readInt(u32, header_buf[0..4], .little));
-            const value_len: usize = @intCast(std.mem.readInt(u32, header_buf[4..8], .little));
-            var flags: EntryFlags = @bitCast(header_buf[8]);
+            const header = bytes[at..][0..17];
+            at += 17;
+            const key_len: usize = @intCast(std.mem.readInt(u32, header[0..4], .little));
+            const value_len: usize = @intCast(std.mem.readInt(u32, header[4..8], .little));
+            var flags: EntryFlags = @bitCast(header[8]);
             flags.arena_owned = true; // never trust the on-disk bit; we own placement
-            const timestamp = std.mem.readInt(u64, header_buf[9..17], .little);
+            const timestamp = std.mem.readInt(u64, header[9..17], .little);
 
-            // No per-allocation errdefers: everything below is arena-owned, and
-            // on a failed load the store's deinit reclaims the arena wholesale.
-            const key = try arena.alloc(u8, key_len);
-            if (try reader.readAll(key) != key.len) {
+            if (bytes.len - at < key_len) {
                 return error.Corruption;
             }
-
-            const value = try arena.alloc(u8, value_len);
-            if (try reader.readAll(value) != value.len) {
+            const key = bytes[at..][0..key_len];
+            at += key_len;
+            if (bytes.len - at < value_len) {
                 return error.Corruption;
             }
+            const value = bytes[at..][0..value_len];
+            at += value_len;
 
-            const entry = try arena.create(Entry);
             entry.* = .{
                 .key = key,
                 .value = value,
@@ -2571,13 +2613,12 @@ pub const Store = struct {
         // hit EOF and we'd swallow the error below. v2 files have a
         // WDBHNSW{1,2}-marked block that restores the registry.
         if (version >= 2 and self.vector_registry != null) {
-            // Continue through the shared buffered reader — it holds read-ahead
-            // bytes the raw file position is already past.
+            var tail = SliceReader{ .bytes = bytes[at..] };
             const resolver = KvResolver{ .store = self };
             // Use a local const to satisfy the &-of-rvalue requirement.
             var resolver_mut = resolver;
             self.vector_registry.?.readFrom(
-                &reader,
+                &tail,
                 KvResolver.resolve,
                 @ptrCast(&resolver_mut),
             ) catch |err| switch (err) {
@@ -2590,6 +2631,12 @@ pub const Store = struct {
                     std.log.warn("Snapshot: HNSW trailer load failed: {s}", .{@errorName(err)});
                 },
             };
+        }
+
+        // Nothing points past the key-value section: give the trailer's bytes back
+        // where the allocator can shrink in place.
+        if (at < bytes.len and self.allocator.resize(bytes, at)) {
+            self.snapshot_bytes = bytes[0..at];
         }
     }
 
@@ -2914,6 +2961,43 @@ test "Store replay handles overwrite and delete safely" {
         try testing.expectEqualStrings("v2", reloaded.get("k").?.value);
         try testing.expect(reloaded.get("to-delete") == null);
     }
+}
+
+test "a file read in slices is the file" {
+    const testing = std.testing;
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try compat.Dir.realPathAlloc(tmp_dir.dir, testing.allocator, ".");
+    defer testing.allocator.free(tmp_path);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/slices.bin", .{tmp_path});
+    defer testing.allocator.free(path);
+
+    // Lengths around the slice count, so the last slice is longer, equal and absent.
+    for ([_]usize{ 1, 7, 8, 9, 4099, 65_536 + 3 }) |len| {
+        const want = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(want);
+        for (want, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+        {
+            const file = try compat.Dir.createFile(core.compat.cwd(), path, .{ .truncate = true });
+            defer compat.File.close(file);
+            try compat.File.writeAll(file, want);
+        }
+        const got = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(got);
+        @memset(got, 0xAA);
+        try Store.readFileInto(path, got, 1); // in slices whatever the size
+        try testing.expectEqualSlices(u8, want, got);
+        @memset(got, 0xAA);
+        try Store.readFileInto(path, got, std.math.maxInt(usize)); // in one piece
+        try testing.expectEqualSlices(u8, want, got);
+    }
+
+    // A file shorter than asked for is an error, not a short read.
+    const long = try testing.allocator.alloc(u8, 65_536 + 4);
+    defer testing.allocator.free(long);
+    try testing.expectError(error.Corruption, Store.readFileInto(path, long, 1));
+    try testing.expectError(error.Corruption, Store.readFileInto(path, long, std.math.maxInt(usize)));
 }
 
 test "Store restores from snapshot then replays WAL" {

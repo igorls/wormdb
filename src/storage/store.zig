@@ -932,10 +932,32 @@ pub const Store = struct {
             flags,
             timestamp,
         );
+        return self.commitVectorWalRecord(key, record);
+    }
 
-        if (!self.wal.?.writer_started) self.wal_enqueue_mutex.lock();
-        defer if (!self.wal.?.writer_started) self.wal_enqueue_mutex.unlock();
-        self.wal.?.commitRecordBytesForLane(shardIndex(key), record) catch return error.IoError;
+    /// Queue a vector metadata record for `key`.
+    ///
+    /// With the background writer it is queued under the key's shard lock, as the SET or
+    /// DELETE it belongs to was: `checkpoint` reads the length of the log while it holds
+    /// every shard lock, and a record queued in the middle of that could land in the
+    /// prefix the checkpoint drops although the graph was captured without it. In direct
+    /// mode `wal_enqueue_mutex` keeps the record and a checkpoint apart.
+    ///
+    /// The caller holds no shard lock for `key` (it has just written the key through the
+    /// store, which takes and releases that lock).
+    fn commitVectorWalRecord(self: *Store, key: []const u8, record: []const u8) StoreError!void {
+        const w = &self.wal.?;
+        const si = shardIndex(key);
+        if (w.writer_started) {
+            const shard = &self.shards[si];
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            w.commitRecordBytesForLane(si, record) catch return error.IoError;
+        } else {
+            self.wal_enqueue_mutex.lock();
+            defer self.wal_enqueue_mutex.unlock();
+            w.commitRecordBytesForLane(si, record) catch return error.IoError;
+        }
     }
 
     /// Append a vector-delete metadata record to the WAL. The KV deletion is
@@ -956,10 +978,7 @@ pub const Store = struct {
             key,
             namespace,
         );
-
-        if (!self.wal.?.writer_started) self.wal_enqueue_mutex.lock();
-        defer if (!self.wal.?.writer_started) self.wal_enqueue_mutex.unlock();
-        self.wal.?.commitRecordBytesForLane(shardIndex(key), record) catch return error.IoError;
+        return self.commitVectorWalRecord(key, record);
     }
 
     /// Lock two keys atomically in stable shard order to avoid deadlocks.
@@ -1894,6 +1913,23 @@ pub const Store = struct {
     ///
     /// A failure before the drop leaves the log complete; restart then replays it over
     /// whichever snapshot is on disk, as after `save` in this mode.
+    ///
+    /// What it costs writers: the flush is waited for with every shard lock held, because
+    /// that is what makes the cut exact. On an idle log it returns at once. Under writes
+    /// it is one fsync of the log, plus the batch the writer is in the middle of, and for
+    /// that long every write and every read that takes a shard lock waits. Weigh that
+    /// before calling this on a timer or from a size trigger under heavy write load.
+    ///
+    /// Vector namespaces: the cut is exact for keys, values and the log, not for the HNSW
+    /// graphs in the snapshot's trailer. A vector write logs its SET and its vector record
+    /// first and updates the graph afterwards, outside any shard lock (at once, or later
+    /// for an async namespace). A checkpoint that falls in between drops both records and
+    /// saves a graph without the vector; on restart no record is left to mark the key, and
+    /// `reconcileVectorIndexes` keeps the graph as it was loaded, until the namespace is
+    /// rebuilt (`vreindex`). `checkpointSync` and the WAL size trigger have the same gap
+    /// in direct mode. So do not checkpoint while vector writes are in flight, or reindex
+    /// the namespaces written during one. Closing the gap takes the graph update and the
+    /// log record under one lock, which is the vector layer's to do.
     pub fn checkpoint(self: *Store) !void {
         switch (self.config.persistence) {
             .none => return error.PersistenceDisabled,
@@ -4452,6 +4488,66 @@ test "what a store was opened from stays where it is, whatever is written after"
     try testing.expect(!store.inSnapshot(store.get("kept:a").?.value));
     try testing.expect(!store.inSnapshot(store.get("kept:b").?.value));
     try testing.expect(store.get("kept:c") == null);
+}
+
+test "with the background writer a vector record is queued under its key's shard lock" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "veclock");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    try store.startBackgroundTasks();
+
+    const Appender = struct {
+        store: *Store,
+        delete: bool,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            self.started.store(true, .release);
+            const result = if (self.delete)
+                self.store.appendVectorDeleteWal("vec:lock:doc", "vec:lock:")
+            else
+                self.store.appendVectorInsertWal("vec:lock:doc", "vec:lock:", "dot", false, false, 1);
+            result catch self.failed.store(true, .release);
+            self.done.store(true, .release);
+        }
+    };
+
+    // `checkpoint` takes its cut of the log with every shard lock held. While this one
+    // is held, as it is then, neither kind of vector record may reach the log.
+    const shard = &store.shards[shardIndex("vec:lock:doc")];
+    for ([_]bool{ false, true }) |delete| {
+        try store.flushWal();
+        const before = try store.walSize();
+        var appender = Appender{ .store = &store, .delete = delete };
+
+        shard.mutex.lock();
+        const thread = std.Thread.spawn(.{}, Appender.run, .{&appender}) catch |e| {
+            shard.mutex.unlock();
+            return e;
+        };
+        while (!appender.started.load(.acquire)) std.Thread.yield() catch {};
+        // Time enough to queue the record, had nothing held it back.
+        core.compat.io().sleep(.fromMilliseconds(30), .awake) catch {};
+        const done_while_held = appender.done.load(.acquire);
+        const size_while_held = store.walSize();
+        shard.mutex.unlock();
+        thread.join();
+
+        try testing.expect(!done_while_held);
+        try testing.expectEqual(before, try size_while_held);
+        try testing.expect(!appender.failed.load(.acquire));
+        try testing.expect((try store.walSize()) > before);
+    }
 }
 
 test "snapshots taken alongside writers hold whole values and nothing that was freed" {

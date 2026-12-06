@@ -287,9 +287,7 @@ pub const Store = struct {
         }
 
         const ordered = try allocator.create(OrderedIndex);
-        errdefer allocator.destroy(ordered);
         ordered.* = OrderedIndex.init(allocator);
-        errdefer ordered.deinit();
 
         var store = Store{
             .allocator = allocator,
@@ -301,6 +299,10 @@ pub const Store = struct {
             .vector_registry = registry,
             .snapshot_arena = std.heap.ArenaAllocator.init(allocator),
         };
+        // A failure from here on (a snapshot that loads and a WAL that does not replay, say)
+        // gives back everything loading built up: the index, the entries, the arena and the
+        // buffer the snapshot was read into.
+        errdefer store.releaseState();
 
         // Load snapshot for full and snapshot modes, skip for none
         if (config.persistence != .none) {
@@ -342,6 +344,12 @@ pub const Store = struct {
             };
         }
         if (self.wal) |*w| w.deinit();
+        self.releaseState();
+    }
+
+    /// Free what the store holds in memory, the WAL aside. For `deinit`, and for an `init`
+    /// that fails after it has started loading.
+    fn releaseState(self: *Store) void {
         self.ordered.deinit();
         self.allocator.destroy(self.ordered);
         for (&self.shards) |*shard| {
@@ -4497,6 +4505,40 @@ test "what a store was opened from stays where it is, whatever is written after"
     try testing.expect(!store.inSnapshot(store.get("kept:a").?.value));
     try testing.expect(!store.inSnapshot(store.get("kept:b").?.value));
     try testing.expect(store.get("kept:c") == null);
+}
+
+test "an init that fails in WAL replay gives back what loading the snapshot built up" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "failinit");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+        var kbuf: [32]u8 = undefined;
+        for (0..200) |i| try store.set(try std.fmt.bufPrint(&kbuf, "k:{d}", .{i}), "in the snapshot", false);
+        try store.save();
+        try store.set("after:1", "in the log", false);
+    }
+
+    // A commit marker with no batch open. Replay refuses the log as corrupt, and by then
+    // the snapshot is loaded and the record in front of the marker is applied.
+    {
+        var marker: [Wal.BATCH_MARKER_LEN]u8 = undefined;
+        Wal.encodeBatchMarker(&marker, .batch_commit, 0);
+        const log = try compat.Dir.openFile(core.compat.cwd(), paths.wal, .{ .mode = .read_write });
+        defer compat.File.close(log);
+        try compat.File.seekTo(log, (try compat.File.stat(log)).size);
+        try compat.File.writeAll(log, &marker);
+    }
+
+    // The testing allocator fails this test if the failed init keeps any of it: the
+    // snapshot's buffer, the arena, the shard tables, the index or the replayed entry.
+    try testing.expectError(error.Corruption, Store.init(testing.allocator, config));
 }
 
 test "with the background writer a vector record is queued under its key's shard lock" {

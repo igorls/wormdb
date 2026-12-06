@@ -70,11 +70,15 @@ pub const ServerConfig = struct {
     /// challenge handshake, and every replicated key is checked against the
     /// peer org's granted prefixes.
     org_trust: ?*const org_trust_mod.OrgTrust = null,
-    /// Called once, on the thread that called `run`, as soon as the listener is bound and
-    /// the kernel is queueing connections, with the port it is bound to (the one the
-    /// system chose when `port` is 0). Whoever started the server can wait for this
-    /// instead of polling the port, and can let the system pick the port.
-    on_listening: ?*const fn (port: u16) void = null,
+    /// Called once, on the thread that called `run`, when the server is ready: the
+    /// listener is bound, the kernel is queueing connections and the workers are started.
+    /// It gets `on_listening_ctx` as it is and the port the listener is bound to (the one
+    /// the system chose when `port` is 0). Whoever started the server can wait for this
+    /// instead of polling the port, and can let the system pick the port. Not called when
+    /// startup fails.
+    on_listening: ?*const fn (ctx: ?*anyopaque, port: u16) void = null,
+    /// Handed to `on_listening`; the server does not look at it.
+    on_listening_ctx: ?*anyopaque = null,
 };
 
 pub const Server = struct {
@@ -912,7 +916,6 @@ pub const Server = struct {
         var listener = try addr.listen(.{ .reuse_address = true, .kernel_backlog = 1024 });
         defer listener.deinit();
         const bound_port = listener.getPort();
-        if (self.config.on_listening) |notify| notify(bound_port);
 
         // Start dedicated subscriber reactor on Linux (0 worker threads pinned per idle SUB).
         if (comptime builtin.os.tag == .linux) {
@@ -944,6 +947,9 @@ pub const Server = struct {
         }
 
         std.log.info("WormDB listening on {s}:{d} ({d} workers)", .{ self.config.bind_address, bound_port, num_workers });
+        // Only now: a caller told "listening" before the reactor and the workers were up
+        // would have been told so by a server that then failed to start.
+        if (self.config.on_listening) |notify| notify(self.config.on_listening_ctx, bound_port);
 
         while (self.running.load(.acquire)) {
             var conn = listener.accept() catch |err| {
@@ -3238,16 +3244,18 @@ test "on_listening reports the port the system chose, and a client can connect a
     const testing = std.testing;
     const net = core.compat.net;
 
+    // The hook's state travels in its context pointer, so two servers in one process
+    // need no globals to tell their ports apart.
     const Listening = struct {
-        var port = std.atomic.Value(u32).init(0);
-        var calls = std.atomic.Value(u32).init(0);
-        fn note(bound: u16) void {
-            _ = calls.fetchAdd(1, .monotonic);
-            port.store(bound, .release);
+        port: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn note(ctx: ?*anyopaque, bound: u16) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            self.port.store(bound, .release);
         }
     };
-    Listening.port.store(0, .release);
-    Listening.calls.store(0, .release);
+    var listening = Listening{};
 
     var store = try Store.init(testing.allocator, .{ .persistence = .none });
     defer store.deinit();
@@ -3262,6 +3270,7 @@ test "on_listening reports the port the system chose, and a client can connect a
         .worker_count = 2,
         .timeout_ms = 5_000,
         .on_listening = Listening.note,
+        .on_listening_ctx = &listening,
     });
     defer server.deinit();
 
@@ -3279,7 +3288,7 @@ test "on_listening reports the port the system chose, and a client can connect a
     defer {
         server.stop();
         // Wake blocked listener.accept() with one loopback connect.
-        const bound: u16 = @intCast(Listening.port.load(.acquire));
+        const bound: u16 = @intCast(listening.port.load(.acquire));
         if (bound != 0) {
             if (net.tcpConnectToAddress(net.Address.initIp4(.{ 127, 0, 0, 1 }, bound))) |*wake_c| {
                 var wc = wake_c.*;
@@ -3290,11 +3299,11 @@ test "on_listening reports the port the system chose, and a client can connect a
     }
 
     var waited: usize = 0;
-    while (Listening.port.load(.acquire) == 0) : (waited += 1) {
+    while (listening.port.load(.acquire) == 0) : (waited += 1) {
         if (run_ctx.failed.load(.acquire) or waited > 5_000) return error.TestUnexpectedResult;
         core.compat.io().sleep(.fromMilliseconds(1), .awake) catch {};
     }
-    const port: u16 = @intCast(Listening.port.load(.acquire));
+    const port: u16 = @intCast(listening.port.load(.acquire));
 
     // The first attempt, with no retry: the hook is called once the kernel queues connections.
     var client = try net.tcpConnectToAddress(net.Address.initIp4(.{ 127, 0, 0, 1 }, port));
@@ -3314,7 +3323,7 @@ test "on_listening reports the port the system chose, and a client can connect a
     defer protocol.deinitResponse(testing.allocator, resp);
     try testing.expect(resp == .value);
     try testing.expectEqualStrings("here", resp.value.?);
-    try testing.expectEqual(@as(u32, 1), Listening.calls.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), listening.calls.load(.acquire));
 }
 
 test "SubReactor shutdown releases parked and resuming subscribers" {

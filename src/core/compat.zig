@@ -349,6 +349,13 @@ pub const File = struct {
         return total;
     }
 
+    /// Read into `buf` from `offset`, leaving the handle's own position alone, so several
+    /// handles (or threads) can read different parts of one file. Returns how many bytes
+    /// were read: fewer than `buf.len` only at the end of the file.
+    pub fn readPositionalAll(file: std.Io.File, buf: []u8, offset: u64) !usize {
+        return file.readPositionalAll(io(), buf, offset);
+    }
+
     pub fn close(file: std.Io.File) void {
         file.close(io());
     }
@@ -933,6 +940,12 @@ pub const net = if (wasm_target) struct {} else struct {
         pub fn accept(self: *ServerCompat) !Connection {
             const stream = try self.inner.accept(io());
             return .{ .stream = .{ .inner = stream } };
+        }
+
+        /// The port the listener is bound to: the one the system chose when it was asked
+        /// for port 0.
+        pub fn getPort(self: *const ServerCompat) u16 {
+            return self.inner.socket.address.getPort();
         }
 
         pub fn deinit(self: *ServerCompat) void {

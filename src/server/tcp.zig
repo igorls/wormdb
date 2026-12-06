@@ -911,7 +911,7 @@ pub const Server = struct {
         const addr = try core.compat.net.Address.parseIp(self.config.bind_address, self.config.port);
         var listener = try addr.listen(.{ .reuse_address = true, .kernel_backlog = 1024 });
         defer listener.deinit();
-        const bound_port = listener.inner.socket.address.getPort();
+        const bound_port = listener.getPort();
         if (self.config.on_listening) |notify| notify(bound_port);
 
         // Start dedicated subscriber reactor on Linux (0 worker threads pinned per idle SUB).

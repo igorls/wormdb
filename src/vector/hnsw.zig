@@ -38,6 +38,14 @@ pub const DistFn = metric_mod.DistFn;
 const narrow_atomics = builtin.cpu.arch.isWasm() and !builtin.cpu.has(.wasm, .atomics);
 const no_sync = narrow_atomics or builtin.single_threaded;
 
+/// How this file starts a thread: `thread_start` of `src/core/compat.zig`, repeated here
+/// for the same reason as the checks above. On Windows the stack size asked for is what
+/// a thread's stack commits up front, and Zig's default asks for 16 MiB.
+const thread_start: std.Thread.SpawnConfig = if (builtin.os.tag == .windows and builtin.output_mode == .Exe)
+    .{ .stack_size = 64 * 1024 }
+else
+    .{};
+
 pub const HnswError = error{
     DimensionMismatch,
     EmptyIndex,
@@ -1865,7 +1873,7 @@ pub const Hnsw = struct {
             var threads: [PARALLEL_MAX_WORKERS - 1]std.Thread = undefined;
             var spawned: usize = 0;
             for (1..n_workers) |wi| {
-                threads[spawned] = std.Thread.spawn(.{}, parallelInsertWorker, .{&args[wi]}) catch break;
+                threads[spawned] = std.Thread.spawn(thread_start, parallelInsertWorker, .{&args[wi]}) catch break;
                 spawned += 1;
             }
 

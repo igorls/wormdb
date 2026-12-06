@@ -2602,7 +2602,7 @@ pub const Store = struct {
             // A handle of its own: reads through one synchronous handle wait for each other.
             const file = try compat.Dir.openFile(core.compat.cwd(), self.path, .{ .mode = .read_only });
             defer compat.File.close(file);
-            if (try file.readPositionalAll(core.compat.io(), self.dest, self.offset) != self.dest.len) {
+            if (try compat.File.readPositionalAll(file, self.dest, self.offset) != self.dest.len) {
                 return error.Corruption;
             }
         }

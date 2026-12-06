@@ -1906,7 +1906,7 @@ pub const Store = struct {
                 self.wal_enqueue_mutex.lock();
                 defer self.wal_enqueue_mutex.unlock();
 
-                var sealed: usize = 0;
+                var sealed: u64 = 0;
                 try self.writeSnapshotSealing(&sealed);
                 try w.dropPrefix(sealed);
             },
@@ -2346,7 +2346,7 @@ pub const Store = struct {
 
     /// `writeSnapshot`; with `sealed`, also reports the length of the WAL prefix the listed
     /// state covers (background WAL writer only), taken while every shard is locked.
-    fn writeSnapshotSealing(self: *Store, sealed: ?*usize) !void {
+    fn writeSnapshotSealing(self: *Store, sealed: ?*u64) !void {
         self.snapshot_mutex.lock();
         defer self.snapshot_mutex.unlock();
 

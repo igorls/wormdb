@@ -596,7 +596,11 @@ pub const Store = struct {
         if (bytes.len == 0 or self.snapshot_bytes.len == 0) return false;
         const first = @intFromPtr(self.snapshot_bytes.ptr);
         const at = @intFromPtr(bytes.ptr);
-        return at >= first and at + bytes.len <= first + self.snapshot_bytes.len;
+        // No sum of an address and a length: a slice near the top of the address space,
+        // or one that is not a real slice at all, must get "no" and not an overflow trap.
+        if (at < first) return false;
+        const rel = at - first;
+        return rel <= self.snapshot_bytes.len and bytes.len <= self.snapshot_bytes.len - rel;
     }
 
     /// Stable receipt metadata for an entry, copied while the shard is locked.
@@ -4472,6 +4476,11 @@ test "what a store was opened from stays where it is, whatever is written after"
     try testing.expect(store.inSnapshot(c));
     try testing.expect(!store.inSnapshot("first of a"));
     try testing.expect(!store.inSnapshot(a[0..0]));
+    // A slice that would end past the top of the address space is not in the snapshot,
+    // and asking is not an overflow trap. Neither slice here is ever read.
+    const top: [*]const u8 = @ptrFromInt(std.math.maxInt(usize) - 3);
+    try testing.expect(!store.inSnapshot(top[0..64]));
+    try testing.expect(!store.inSnapshot(a.ptr[0 .. store.snapshot_bytes.len + 1]));
 
     // The same length, another length, gone, and a snapshot taken after: none
     // of them touches the bytes the store was opened from.

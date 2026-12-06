@@ -580,6 +580,25 @@ pub const Store = struct {
         return false;
     }
 
+    /// True when `bytes` lie in what this store was opened from: the snapshot's
+    /// key-value section, which every entry loaded from it points into.
+    ///
+    /// Those bytes stay where they are and as they are until the store is
+    /// closed. A later write or delete of the key leaves them alone (the entry
+    /// gets a buffer of its own), so whoever reads a value with
+    /// `readWithCallback` and finds it here may go on reading these bytes with
+    /// no lock held, for as long as the store is open. They say what the key
+    /// held when the store was opened, not what it holds now: keeping up with
+    /// later writes is the caller's business.
+    ///
+    /// Takes no lock, so it may be called from inside a read callback.
+    pub fn inSnapshot(self: *const Store, bytes: []const u8) bool {
+        if (bytes.len == 0 or self.snapshot_bytes.len == 0) return false;
+        const first = @intFromPtr(self.snapshot_bytes.ptr);
+        const at = @intFromPtr(bytes.ptr);
+        return at >= first and at + bytes.len <= first + self.snapshot_bytes.len;
+    }
+
     /// Stable receipt metadata for an entry, copied while the shard is locked.
     pub const EntryMetadata = struct {
         timestamp: u64,
@@ -4386,6 +4405,53 @@ test "a snapshot that fails lets go of what writers changed meanwhile" {
     try testing.expectEqualStrings("AAAA", store.get("cut:a").?.value);
     try testing.expect(store.get("cut:c") == null);
     try store.save();
+}
+
+test "what a store was opened from stays where it is, whatever is written after" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "inplace");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .snapshot };
+
+    {
+        var first = try Store.init(testing.allocator, config);
+        defer first.deinit();
+        try first.set("kept:a", "first of a", false);
+        try first.set("kept:b", "first of b", false);
+        try first.set("kept:c", "first of c", false);
+        // Written by this process: the next write of the key may reuse or free it.
+        try testing.expect(!first.inSnapshot(first.get("kept:a").?.value));
+    }
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    const a = store.get("kept:a").?.value;
+    const b = store.get("kept:b").?.value;
+    const c = store.get("kept:c").?.value;
+    try testing.expect(store.inSnapshot(a));
+    try testing.expect(store.inSnapshot(b));
+    try testing.expect(store.inSnapshot(c));
+    try testing.expect(!store.inSnapshot("first of a"));
+    try testing.expect(!store.inSnapshot(a[0..0]));
+
+    // The same length, another length, gone, and a snapshot taken after: none
+    // of them touches the bytes the store was opened from.
+    try store.set("kept:a", "again in a", false);
+    try store.set("kept:b", "b, at more length", false);
+    try store.delete("kept:c");
+    try store.save();
+    try testing.expectEqualStrings("first of a", a);
+    try testing.expectEqualStrings("first of b", b);
+    try testing.expectEqualStrings("first of c", c);
+    try testing.expect(store.inSnapshot(a));
+
+    try testing.expectEqualStrings("again in a", store.get("kept:a").?.value);
+    try testing.expect(!store.inSnapshot(store.get("kept:a").?.value));
+    try testing.expect(!store.inSnapshot(store.get("kept:b").?.value));
+    try testing.expect(store.get("kept:c") == null);
 }
 
 test "snapshots taken alongside writers hold whole values and nothing that was freed" {

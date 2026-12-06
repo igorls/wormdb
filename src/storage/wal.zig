@@ -741,7 +741,9 @@ pub const Wal = struct {
                 lane.bytes_enqueued.store(lane.bytes_enqueued.load(.monotonic) + owned.len, .monotonic);
                 lane.large_pending.store(owned.ptr, .seq_cst);
                 // After the pointer: a cut that reads this count has the record in reach.
-                lane.large_published.store(lane.large_published.load(.monotonic) +% 1, .release);
+                // seq_cst: the other half of the writer's look at this count before it parks
+                // (`hasUnsettledLarge`), with `wakeConsumerIfParked` below.
+                lane.large_published.store(lane.large_published.load(.monotonic) +% 1, .seq_cst);
                 lane.mutex.unlock();
                 self.wakeConsumerIfParked();
                 return;
@@ -766,6 +768,17 @@ pub const Wal = struct {
         for (&self.lanes) |*lane| {
             if (lane.head.load(.acquire) != lane.tail.load(.acquire)) return true;
             if (lane.large_pending.load(.acquire) != null) return true;
+        }
+        return false;
+    }
+
+    /// True when a lane has counted an oversized record that is not settled yet. The count
+    /// is raised just after the record becomes visible, so the batch that wrote the record
+    /// may have settled one short. The writer looks here before it parks, or a `flush`
+    /// waiting for that count could sit out a whole park interval.
+    fn hasUnsettledLarge(self: *Wal) bool {
+        for (&self.lanes) |*lane| {
+            if (lane.settled_large.load(.seq_cst) != lane.large_published.load(.seq_cst)) return true;
         }
         return false;
     }
@@ -1086,7 +1099,8 @@ pub const Wal = struct {
             // with producer's lane.tail/large_pending.store(.seq_cst) + consumer_parked.load(.seq_cst).
             const futex_val = self.wake_futex.load(.acquire);
             self.consumer_parked.store(true, .seq_cst);
-            if (!self.hasPendingRecords() and !self.sync_requested.load(.seq_cst) and
+            if (!self.hasPendingRecords() and !self.hasUnsettledLarge() and
+                !self.sync_requested.load(.seq_cst) and
                 !self.drop_requested.load(.seq_cst) and self.writer_running.load(.seq_cst))
             {
                 compat.Futex.timedWait(&self.wake_futex, futex_val, 1_000_000);

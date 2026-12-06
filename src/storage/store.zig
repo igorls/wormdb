@@ -107,6 +107,9 @@ pub const Store = struct {
     /// when the snapshot is done with it (`endSnapshotRead`).
     retired_mutex: core.compat.Mutex = .{},
     retired: std.ArrayListUnmanaged(Retired) = .empty,
+    /// Bumped and woken each time a snapshot stops reading the live entries; a `retire`
+    /// that could not remember its memory waits here for that.
+    snapshot_done_futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     config: Config,
     /// Bump arena owning every snapshot-loaded entry (key, value, and Entry
     /// struct — flagged `arena_owned`). Snapshot data is overwhelmingly the
@@ -394,10 +397,12 @@ pub const Store = struct {
                     return;
                 }
                 // No memory to remember it by. Wait the snapshot out instead: it
-                // takes no shard lock to finish, so this cannot deadlock.
+                // takes no shard lock to finish, so this cannot deadlock. The wait
+                // ends when the snapshot does (`endSnapshotRead` wakes it), and now
+                // and then in between to try for memory again.
+                const seen = self.snapshot_done_futex.load(.acquire);
                 self.retired_mutex.unlock();
-                var never = std.atomic.Value(u32).init(0);
-                compat.Futex.timedWait(&never, 0, 200_000);
+                compat.Futex.timedWait(&self.snapshot_done_futex, seen, 200_000);
                 self.retired_mutex.lock();
             }
             self.retired_mutex.unlock();
@@ -432,7 +437,11 @@ pub const Store = struct {
         self.snapshot_reading.store(false, .release);
         var kept = self.retired;
         self.retired = .empty;
+        // Under the mutex, so a `retire` that read the old count while it held the mutex
+        // and saw a snapshot still reading does not sleep through this.
+        _ = self.snapshot_done_futex.fetchAdd(1, .release);
         self.retired_mutex.unlock();
+        compat.Futex.wake(&self.snapshot_done_futex, std.math.maxInt(u32));
         for (kept.items) |what| self.freeRetired(what);
         kept.deinit(self.allocator);
     }

@@ -99,6 +99,14 @@ pub const Store = struct {
     /// Lock order: wal_enqueue (if held) -> snapshot -> shards. Covers the
     /// entire copy/write/rename so every caller shares one snapshot writer.
     snapshot_mutex: core.compat.Mutex = .{},
+    /// Set while a snapshot is being written out of the live entries. That part
+    /// holds no shard lock, so until it is over nothing it may still read is
+    /// overwritten in place or freed (`retire`). Set with every shard locked.
+    snapshot_reading: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// What writers took out of the live set while `snapshot_reading`. Freed
+    /// when the snapshot is done with it (`endSnapshotRead`).
+    retired_mutex: core.compat.Mutex = .{},
+    retired: std.ArrayListUnmanaged(Retired) = .empty,
     config: Config,
     /// Bump arena owning every snapshot-loaded entry (key, value, and Entry
     /// struct — flagged `arena_owned`). Snapshot data is overwhelmingly the
@@ -127,6 +135,10 @@ pub const Store = struct {
     fail_ordered_insert_for_test: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     fail_snapshot_sync_for_test: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     fail_snapshot_dir_sync_for_test: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    /// Called by a snapshot once it has listed the live entries and let go of the
+    /// shard locks, before it writes any of them.
+    after_snapshot_cut_for_test: if (@import("builtin").is_test) ?*const fn (*Store) void else void = if (@import("builtin").is_test) null else {},
+    fail_retire_for_test: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// Frozen sorted-string segments (`.wsst`, see sst.zig) mounted as a
     /// TRANSPARENT overlay: GET/scan/EXEC consult live shards first, then each
     /// sst in attach order — so live writes shadow frozen keys and procedures
@@ -339,6 +351,7 @@ pub const Store = struct {
             }
             shard.data.deinit(self.allocator);
         }
+        self.endSnapshotRead();
         self.snapshot_arena.deinit();
         if (self.snapshot_bytes.len > 0) self.allocator.free(self.snapshot_bytes);
         self.snapshot_bytes = &.{};
@@ -349,8 +362,71 @@ pub const Store = struct {
         // Arena-owned entries are reclaimed wholesale when the arena dies; a
         // deleted/superseded one just sits unused in it until then.
         if (entry.flags.arena_owned) return;
-        entry.deinit(self.allocator);
-        self.allocator.destroy(entry);
+        self.retire(.{ .entry = entry });
+    }
+
+    /// Memory a writer has taken out of the live set: a whole entry, or the old
+    /// value of one that got a new value.
+    const Retired = union(enum) {
+        entry: *Entry,
+        bytes: []const u8,
+    };
+
+    /// Free `what`, unless a snapshot is still reading the live entries: then it
+    /// is kept until that snapshot is done, because the snapshot may hold the
+    /// very bytes. The caller holds the shard lock that took `what` out of the
+    /// live set, or is the only one who ever had it.
+    fn retire(self: *Store, what: Retired) void {
+        if (self.snapshot_reading.load(.acquire)) {
+            self.retired_mutex.lock();
+            // Looked at again under the mutex `endSnapshotRead` clears it under.
+            while (self.snapshot_reading.load(.acquire)) {
+                if (self.rememberRetired(what)) {
+                    self.retired_mutex.unlock();
+                    return;
+                }
+                // No memory to remember it by. Wait the snapshot out instead: it
+                // takes no shard lock to finish, so this cannot deadlock.
+                self.retired_mutex.unlock();
+                var never = std.atomic.Value(u32).init(0);
+                compat.Futex.timedWait(&never, 0, 200_000);
+                self.retired_mutex.lock();
+            }
+            self.retired_mutex.unlock();
+        }
+        self.freeRetired(what);
+    }
+
+    /// Caller holds `retired_mutex`.
+    fn rememberRetired(self: *Store, what: Retired) bool {
+        if (@import("builtin").is_test and self.fail_retire_for_test > 0) {
+            self.fail_retire_for_test -= 1;
+            return false;
+        }
+        self.retired.append(self.allocator, what) catch return false;
+        return true;
+    }
+
+    fn freeRetired(self: *Store, what: Retired) void {
+        switch (what) {
+            .entry => |entry| {
+                entry.deinit(self.allocator);
+                self.allocator.destroy(entry);
+            },
+            .bytes => |bytes| self.allocator.free(bytes),
+        }
+    }
+
+    /// The snapshot no longer reads the live entries: in-place writes are allowed
+    /// again, and what was kept back for it is freed.
+    fn endSnapshotRead(self: *Store) void {
+        self.retired_mutex.lock();
+        self.snapshot_reading.store(false, .release);
+        var kept = self.retired;
+        self.retired = .empty;
+        self.retired_mutex.unlock();
+        for (kept.items) |what| self.freeRetired(what);
+        kept.deinit(self.allocator);
     }
 
     /// Insert or replace `entry` in a shard's hashmap + ordered index, keeping
@@ -726,7 +802,10 @@ pub const Store = struct {
         if (@import("builtin").is_test and self.fail_put_reserve_for_test) return error.OutOfMemory;
         if (existing_opt) |existing| {
             if (!existing.flags.arena_owned) {
-                if (existing.value.len == value.len) {
+                // Over the old bytes only while no snapshot is reading them. The
+                // flag cannot turn on before this write is committed: it is set
+                // with every shard locked, this one included.
+                if (existing.value.len == value.len and !self.snapshot_reading.load(.acquire)) {
                     return .{ .in_place_same_len = existing };
                 }
                 const new_val = self.allocator.dupe(u8, value) catch return error.OutOfMemory;
@@ -774,7 +853,7 @@ pub const Store = struct {
                 existing.flags = .{ .is_worm = is_worm, .is_deleted = false };
             },
             .in_place_new_val => |p| {
-                self.allocator.free(p.entry.value);
+                self.retire(.{ .bytes = p.entry.value });
                 p.entry.value = p.new_val;
                 p.entry.timestamp = timestamp;
                 p.entry.flags = .{ .is_worm = is_worm, .is_deleted = false };
@@ -1788,9 +1867,9 @@ pub const Store = struct {
     /// Snapshot the live state and drop the WAL records it covers, in either WAL mode.
     ///
     /// Direct mode is `checkpointSync`. With the background WAL writer, writers are not
-    /// stopped: while the snapshot holds every shard lock to copy the state, the log is
+    /// stopped: while the snapshot holds every shard lock to list the state, the log is
     /// flushed and its length noted (`Wal.flushedLen`). Every record in that prefix is in
-    /// the copy, because a write queues its record and updates the shard under the same
+    /// the list, because a write queues its record and updates the shard under the same
     /// shard lock. Once the snapshot is durable the prefix is dropped (`Wal.dropPrefix`)
     /// and whatever was written meanwhile stays in the log.
     ///
@@ -2246,18 +2325,24 @@ pub const Store = struct {
         return self.writeSnapshotSealing(null);
     }
 
-    /// `writeSnapshot`; with `sealed`, also reports the length of the WAL prefix the copied
+    /// `writeSnapshot`; with `sealed`, also reports the length of the WAL prefix the listed
     /// state covers (background WAL writer only), taken while every shard is locked.
     fn writeSnapshotSealing(self: *Store, sealed: ?*usize) !void {
         self.snapshot_mutex.lock();
         defer self.snapshot_mutex.unlock();
 
-        // Phase 1: under all shard locks, deep-copy each shard's already-sorted
-        // entries (+ optional HNSW trailer bytes) into a single bump arena.
-        // Phase 2 (256-way merge + disk I/O) does NOT hold shard locks (#91).
+        // Phase 1: under all shard locks, list the entries in key order: where
+        // each key and value is, not a copy of it (+ optional HNSW trailer bytes).
+        // Phase 2 (disk I/O) does NOT hold shard locks (#91) and reads the keys and
+        // values where they are. From the moment the list is taken until phase 2
+        // is over, `snapshot_reading` keeps writers from overwriting a value in
+        // place or freeing what they replace or delete (`retire`), so the bytes
+        // the list points at stay exactly as they were under the locks. Holding
+        // the locks for a list instead of a copy is what keeps the pause short and
+        // the snapshot from needing a second copy of the store in memory.
         const SnapRec = struct {
-            key: []u8,
-            value: []u8,
+            key: []const u8,
+            value: []const u8,
             flags: EntryFlags,
             timestamp: u64,
         };
@@ -2271,9 +2356,16 @@ pub const Store = struct {
         var hnsw_trailer: std.ArrayListUnmanaged(u8) = .empty;
         defer hnsw_trailer.deinit(self.allocator);
 
+        // Runs on every way out, after the shard locks are released.
+        defer self.endSnapshotRead();
+
         {
             for (&self.shards) |*shard| shard.mutex.lock();
             defer for (&self.shards) |*shard| shard.mutex.unlock();
+
+            // Before the first entry is listed: a writer that gets its shard lock
+            // back must already see it.
+            self.snapshot_reading.store(true, .release);
 
             try records.ensureTotalCapacity(snap_alloc, self.live_keys.load(.monotonic));
 
@@ -2290,8 +2382,8 @@ pub const Store = struct {
                     var flags = entry.flags;
                     flags.arena_owned = false;
                     try c.records.append(c.snap_alloc, .{
-                        .key = try c.snap_alloc.dupe(u8, entry.key),
-                        .value = try c.snap_alloc.dupe(u8, entry.value),
+                        .key = entry.key,
+                        .value = entry.value,
                         .flags = flags,
                         .timestamp = entry.timestamp,
                     });
@@ -2299,7 +2391,7 @@ pub const Store = struct {
             }.visit);
 
             // Capture HNSW while shards are still locked so the trailer matches
-            // the copied KV set (Copilot: unlocked writeTo raced with vinsert).
+            // the listed KV set (Copilot: unlocked writeTo raced with vinsert).
             if (self.vector_registry) |reg| {
                 if (reg.map.count() > 0) {
                     const MemWriter = struct {
@@ -2318,9 +2410,12 @@ pub const Store = struct {
             }
 
             // Still under every shard lock: no write is between queueing its record and
-            // updating its shard, so the log up to here is exactly what was just copied.
+            // updating its shard, so the log up to here is exactly what was just listed.
             // The WAL writer needs no shard lock, so waiting for it here cannot deadlock.
             if (sealed) |out| out.* = try self.wal.?.flushedLen();
+        }
+        if (@import("builtin").is_test) {
+            if (self.after_snapshot_cut_for_test) |hook| hook(self);
         }
 
         const temp_snapshot_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{self.config.snapshot_path});
@@ -4130,6 +4225,250 @@ test "checkpoint alongside writers: every acknowledged write survives restart, t
         }
     }
     try testing.expectEqual(n_threads * (keys - keys / 3), reopened.count());
+}
+
+/// Writes made from inside a snapshot, between the moment it has listed the live
+/// entries and the moment it writes them out: every kind that would change or free
+/// bytes the list points at.
+const CutWrites = struct {
+    var ran: usize = 0;
+    var failed: bool = false;
+    var a_before: [*]const u8 = undefined;
+
+    fn run(s: *Store) void {
+        ran += 1;
+        work(s) catch {
+            failed = true;
+        };
+    }
+
+    fn work(s: *Store) !void {
+        const testing = std.testing;
+        try testing.expect(s.snapshot_reading.load(.acquire));
+        a_before = s.get("cut:a").?.value.ptr;
+
+        // Same length: in place at any other time, a new buffer now.
+        try s.set("cut:a", "AAAA", false);
+        try testing.expect(s.get("cut:a").?.value.ptr != a_before);
+        try testing.expectEqualStrings("aaaa", a_before[0..4]);
+        // Another length: the old value would be freed.
+        try s.set("cut:b", "a longer value than before", false);
+        // A delete would free the whole entry. Twice there is no memory to keep it
+        // back with; the writer waits and tries again.
+        s.fail_retire_for_test = 2;
+        try s.delete("cut:c");
+        try testing.expectEqual(@as(usize, 0), s.fail_retire_for_test);
+        // A key the snapshot never listed.
+        try s.set("cut:e", "eeee", false);
+        // An entry that came from a snapshot is replaced, never freed: there is
+        // nothing of it to keep back.
+        if (s.get("old:1")) |e| {
+            if (e.flags.arena_owned) try s.set("old:1", "moved on", false);
+        }
+
+        try testing.expectEqual(@as(usize, 3), s.retired.items.len);
+    }
+};
+
+test "a snapshot holds the state at its cut, whatever is written while it goes to disk" {
+    if (!Wal.use_background_writer) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "cut");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const other_wal = try std.fmt.allocPrint(testing.allocator, "{s}.alone", .{paths.wal});
+    defer testing.allocator.free(other_wal);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+    const snapshot_alone = Config{ .wal_path = other_wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    var kbuf: [32]u8 = undefined;
+    // Two turns: in the second the store holds entries that came from a snapshot.
+    for (0..2) |turn| {
+        var store = try Store.init(testing.allocator, config);
+        defer store.deinit();
+        try store.startBackgroundTasks();
+
+        if (turn == 0) {
+            for (0..300) |i| try store.set(try std.fmt.bufPrint(&kbuf, "old:{d}", .{i}), "from the first turn", false);
+        }
+        try store.set("cut:a", "aaaa", false);
+        try store.set("cut:b", "bbbb", false);
+        try store.set("cut:c", "cccc", false);
+        try store.delete("cut:e");
+
+        // With no snapshot on its way, a value of the same length is written in place.
+        const in_place = store.get("cut:a").?.value.ptr;
+        try store.set("cut:a", "aaaa", false);
+        try testing.expect(store.get("cut:a").?.value.ptr == in_place);
+
+        CutWrites.ran = 0;
+        CutWrites.failed = false;
+        store.after_snapshot_cut_for_test = CutWrites.run;
+        try store.checkpoint();
+        store.after_snapshot_cut_for_test = null;
+        try testing.expectEqual(@as(usize, 1), CutWrites.ran);
+        try testing.expect(!CutWrites.failed);
+
+        // The snapshot is done: nothing is held back, and writes are in place again.
+        try testing.expect(!store.snapshot_reading.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), store.retired.items.len);
+        const again = store.get("cut:a").?.value.ptr;
+        try store.set("cut:a", "AAAA", false);
+        try testing.expect(store.get("cut:a").?.value.ptr == again);
+
+        // The live store has what was written during the snapshot.
+        try testing.expectEqualStrings("AAAA", store.get("cut:a").?.value);
+        try testing.expectEqualStrings("a longer value than before", store.get("cut:b").?.value);
+        try testing.expect(store.get("cut:c") == null);
+        try testing.expectEqualStrings("eeee", store.get("cut:e").?.value);
+        const moved = if (turn == 0) "from the first turn" else "moved on";
+        try testing.expectEqualStrings(moved, store.get("old:1").?.value);
+
+        // The snapshot file alone has the state at the cut.
+        {
+            var cut = try Store.init(testing.allocator, snapshot_alone);
+            defer cut.deinit();
+            try testing.expectEqualStrings("aaaa", cut.get("cut:a").?.value);
+            try testing.expectEqualStrings("bbbb", cut.get("cut:b").?.value);
+            try testing.expectEqualStrings("cccc", cut.get("cut:c").?.value);
+            try testing.expect(cut.get("cut:e") == null);
+            try testing.expectEqual(@as(usize, 303), cut.count());
+            try testing.expectEqualStrings("from the first turn", cut.get("old:1").?.value);
+            try testing.expectEqualStrings("from the first turn", cut.get("old:299").?.value);
+        }
+        try store.flushWal();
+    }
+
+    // Snapshot and log together are the live state.
+    var reopened = try Store.init(testing.allocator, config);
+    defer reopened.deinit();
+    try testing.expectEqualStrings("AAAA", reopened.get("cut:a").?.value);
+    try testing.expectEqualStrings("a longer value than before", reopened.get("cut:b").?.value);
+    try testing.expect(reopened.get("cut:c") == null);
+    try testing.expectEqualStrings("eeee", reopened.get("cut:e").?.value);
+    try testing.expectEqualStrings("moved on", reopened.get("old:1").?.value);
+    try testing.expectEqualStrings("from the first turn", reopened.get("old:0").?.value);
+    try testing.expectEqual(@as(usize, 303), reopened.count());
+}
+
+test "a snapshot that fails lets go of what writers changed meanwhile" {
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "cutfail");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .snapshot };
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    try store.set("cut:a", "aaaa", false);
+    try store.set("cut:b", "bbbb", false);
+    try store.set("cut:c", "cccc", false);
+
+    CutWrites.ran = 0;
+    CutWrites.failed = false;
+    store.after_snapshot_cut_for_test = CutWrites.run;
+    store.fail_snapshot_sync_for_test = true;
+    try testing.expectError(error.InjectedSnapshotSyncFailure, store.save());
+    store.fail_snapshot_sync_for_test = false;
+    store.after_snapshot_cut_for_test = null;
+    try testing.expectEqual(@as(usize, 1), CutWrites.ran);
+    try testing.expect(!CutWrites.failed);
+
+    // Nothing is held back (the test allocator would report it as a leak), no
+    // snapshot file was left, and the store goes on as if none had been tried.
+    try testing.expect(!store.snapshot_reading.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), store.retired.items.len);
+    try testing.expectError(error.FileNotFound, compat.Dir.openFile(core.compat.cwd(), paths.snapshot, .{ .mode = .read_only }));
+    try testing.expectEqualStrings("AAAA", store.get("cut:a").?.value);
+    try testing.expect(store.get("cut:c") == null);
+    try store.save();
+}
+
+test "snapshots taken alongside writers hold whole values and nothing that was freed" {
+    if (!Wal.use_background_writer) return;
+    if (@import("builtin").single_threaded) return;
+    const testing = std.testing;
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try walTestPaths(&tmp_dir, "cut_mt");
+    defer testing.allocator.free(paths.wal);
+    defer testing.allocator.free(paths.snapshot);
+    const other_wal = try std.fmt.allocPrint(testing.allocator, "{s}.alone", .{paths.wal});
+    defer testing.allocator.free(other_wal);
+    const config = Config{ .wal_path = paths.wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+    const snapshot_alone = Config{ .wal_path = other_wal, .snapshot_path = paths.snapshot, .persistence = .full, .sync_writes = true };
+
+    const n_threads: usize = 4;
+    const keys: usize = 64;
+    // A value is one byte, 1 to 100, repeated: a value changed while a snapshot
+    // read it shows as mixed bytes, and one that was freed as bytes out of range
+    // (the test allocator overwrites what it frees).
+    const Worker = struct {
+        fn run(s: *Store, tid: usize, stop: *std.atomic.Value(bool), failures: *std.atomic.Value(usize)) void {
+            var kbuf: [32]u8 = undefined;
+            var vbuf: [64]u8 = undefined;
+            var round: usize = 0;
+            while (!stop.load(.acquire)) : (round += 1) {
+                for (0..keys) |k| {
+                    const key = std.fmt.bufPrint(&kbuf, "w{d}:k{d}", .{ tid, k }) catch unreachable;
+                    const byte: u8 = @intCast(1 + (round + k) % 100);
+                    const kind = (round + k) % 5;
+                    if (kind == 0) {
+                        s.delete(key) catch {
+                            _ = failures.fetchAdd(1, .monotonic);
+                        };
+                        continue;
+                    }
+                    // Three in five are the same length as before: written in
+                    // place, unless a snapshot is reading.
+                    const len: usize = if (kind == 4) 32 + byte % 32 else 64;
+                    @memset(vbuf[0..len], byte);
+                    s.set(key, vbuf[0..len], false) catch {
+                        _ = failures.fetchAdd(1, .monotonic);
+                    };
+                }
+            }
+        }
+    };
+
+    var store = try Store.init(testing.allocator, config);
+    defer store.deinit();
+    try store.startBackgroundTasks();
+
+    var stop = std.atomic.Value(bool).init(false);
+    var failures = std.atomic.Value(usize).init(0);
+    var threads: [n_threads]std.Thread = undefined;
+    for (0..n_threads) |t| threads[t] = try std.Thread.spawn(.{}, Worker.run, .{ &store, t, &stop, &failures });
+    errdefer {
+        stop.store(true, .release);
+        for (&threads) |th| th.join();
+    }
+
+    var seen: usize = 0;
+    for (0..16) |_| {
+        try store.checkpoint();
+        var cut = try Store.init(testing.allocator, snapshot_alone);
+        defer cut.deinit();
+        const rows = try cut.scanPrefix("w", 0, testing.allocator);
+        defer freeScanResults(testing.allocator, rows);
+        for (rows) |row| {
+            try testing.expect(row.value.len >= 32 and row.value.len <= 64);
+            const byte = row.value[0];
+            try testing.expect(byte >= 1 and byte <= 100);
+            try testing.expect(std.mem.allEqual(u8, row.value, byte));
+        }
+        seen += rows.len;
+    }
+    stop.store(true, .release);
+    for (&threads) |th| th.join();
+    try testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
+    try testing.expect(seen > 0);
+    try testing.expect(!store.snapshot_reading.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), store.retired.items.len);
 }
 
 test "Store.save truncates WAL in direct mode" {

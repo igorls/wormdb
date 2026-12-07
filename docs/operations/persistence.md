@@ -6,7 +6,7 @@ WormDB offers three persistence modes via the `--persistence` flag. The right ch
 
 | Mode       | What It Does                         | Data Survives Crash?           | Per-Write Disk IO? |
 | ---------- | ------------------------------------ | ------------------------------ | ------------------ |
-| `full`     | WAL append on every write + snapshot | ✅ Yes (snapshot + WAL replay) | Yes                |
+| `full`     | WAL append on every write + snapshot | ✅ Up to the last flushed WAL batch | Yes (group commit) |
 | `snapshot` | Snapshot on shutdown/SAVE only       | ⚠️ Last snapshot only          | No                 |
 | `none`     | Pure in-memory                       | ❌ No                          | No                 |
 
@@ -22,7 +22,7 @@ flowchart TB
 	memOnly --> run
 
 	run --> write{"Write Command"}
-	write -->|full| walAppend["Append WAL record<br/>(CRC32 protected)"]
+	write -->|full| walAppend["Queue WAL record<br/>(CRC32, group commit)"]
 	write -->|snapshot / none| memUpdate["Update memory only"]
 
 	walAppend --> memUpdate2["Update memory"]
@@ -36,9 +36,9 @@ flowchart TB
 ./zig-out/bin/wormdb --persistence full --port 6389 --data ./data
 ```
 
-Every `SET` and `DEL` is appended to the Write-Ahead Log before the response is sent. On startup, the server loads any existing snapshot and then replays the WAL to recover writes made after the last snapshot.
+Every `SET` and `DEL` is handed to the Write-Ahead Log before the response is sent. On startup, the server loads any existing snapshot and then replays the WAL to recover writes made after the last snapshot.
 
-This is the **strongest durability guarantee**. If the process crashes or the machine loses power, you lose at most the writes that were in-flight at the moment of failure. This is the default mode.
+This is the **strongest durability mode** and the default. With the default synchronous writes, the response is sent once the record is **queued** for the WAL writer, not after it reaches disk. The writer drains continuously and fsyncs each batch, so the window is short, but a crash or power loss can drop the most recent batch, including writes the client already saw acknowledged. Recovery never applies part of a batch: every key comes back as of the same moment. See [Sync Behavior](#sync-behavior).
 
 ::: tip
 Use `SAVE` periodically or before maintenance to write a fresh snapshot. This allows WAL truncation and speeds up the next startup — fewer records to replay.
@@ -46,13 +46,22 @@ Use `SAVE` periodically or before maintenance to write a fresh snapshot. This al
 
 ### Sync Behavior
 
-By default, WAL writes are synchronous (`sync_writes=true`), meaning the operating system is instructed to flush to disk. The `--no-sync` flag disables this:
+By default, WAL writes are synchronous (`sync_writes=true`). The request path only copies the encoded record into one of 32 in-memory lanes and returns. A background writer gathers everything queued across the lanes into one batch, writes it, and calls fsync once for the whole batch (group commit). Under load a batch holds many writes, which is what keeps per-write latency low; the cost is that an acknowledged write is durable only once its batch's fsync completes.
+
+The `--no-sync` flag turns fsync off:
 
 ```bash
 ./zig-out/bin/wormdb --persistence full --no-sync --port 6389 --data ./data
 ```
 
-This trades a meaningful reduction in write latency for weaker durability — the OS may buffer writes, so a power loss could lose the last few records even though they were "appended" to the WAL.
+Without sync, each record is written to the WAL file inline, before the response, but never flushed. The operating system buffers it, so the record survives a process crash but a power loss or kernel crash can lose the last records the OS had not written yet.
+
+| Setting | Response sent after | Process crash | Power loss |
+| --- | --- | --- | --- |
+| `sync_writes=true` (default) | Record queued for the WAL writer | Can lose the unflushed batch | Can lose the unflushed batch |
+| `--no-sync` | Record written to the file, no fsync | Keeps written records | Can lose what the OS had buffered |
+
+Single-threaded builds (wasm32) have no background writer: with `sync_writes` each record is written and fsynced inline before the response.
 
 ## Snapshot Mode
 

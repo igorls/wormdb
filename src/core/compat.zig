@@ -87,6 +87,21 @@ pub const AtomicU64 = if (narrow_u64_atomics) struct {
     }
 } else std.atomic.Value(u64);
 
+/// How the engine starts a thread.
+///
+/// On Windows the stack size asked for is what the thread's stack commits up
+/// front, and Zig's default asks for 16 MiB: a server with 48 workers held
+/// about 1 GB of commit charge for stacks it never touched. How far a stack
+/// may grow is another matter: that is the reserve in the executable's own
+/// header, 16 MiB as Zig links it, unless more is asked for here. So asking
+/// for little costs no depth, and the stack grows as it is used, as it does
+/// on every other system. In a library the header is the host program's, and
+/// the default stays.
+pub const thread_start: std.Thread.SpawnConfig = if (builtin.os.tag == .windows and builtin.output_mode == .Exe)
+    .{ .stack_size = 64 * 1024 }
+else
+    .{};
+
 /// A convenience Mutex wrapper using the global single-threaded Io instance.
 /// In 0.16, std.Io.Mutex.lock/unlock require an Io parameter.
 /// This wrapper provides the old `.lock()` / `.unlock()` API that WormDB uses
@@ -332,6 +347,13 @@ pub const File = struct {
             total += slice;
         }
         return total;
+    }
+
+    /// Read into `buf` from `offset`, leaving the handle's own position alone, so several
+    /// handles (or threads) can read different parts of one file. Returns how many bytes
+    /// were read: fewer than `buf.len` only at the end of the file.
+    pub fn readPositionalAll(file: std.Io.File, buf: []u8, offset: u64) !usize {
+        return file.readPositionalAll(io(), buf, offset);
     }
 
     pub fn close(file: std.Io.File) void {
@@ -920,6 +942,12 @@ pub const net = if (wasm_target) struct {} else struct {
             return .{ .stream = .{ .inner = stream } };
         }
 
+        /// The port the listener is bound to: the one the system chose when it was asked
+        /// for port 0.
+        pub fn getPort(self: *const ServerCompat) u16 {
+            return self.inner.socket.address.getPort();
+        }
+
         pub fn deinit(self: *ServerCompat) void {
             self.inner.deinit(io());
         }
@@ -1386,4 +1414,58 @@ test "ShardedRwLock multi-threaded mutual exclusion under 8 readers + 2 writers"
     try testing.expectEqual(@as(u64, NUM_WRITERS * WRITER_ITERS), shared.a);
     try testing.expectEqual(@as(u64, (NUM_WRITERS * WRITER_ITERS) * 3 + 7), shared.b);
     try testing.expect(shared.reads_completed.load(.acquire) >= NUM_READERS * 1_000);
+}
+
+test "thread_start leaves a stack to grow instead of committing all of it" {
+    if (comptime builtin.os.tag != .windows or builtin.single_threaded or @sizeOf(usize) != 8) return error.SkipZigTest;
+
+    const win = struct {
+        /// MEMORY_BASIC_INFORMATION, 64-bit.
+        const Region = extern struct {
+            base: ?*anyopaque,
+            allocation_base: ?*anyopaque,
+            allocation_protect: u32,
+            partition: u16,
+            size: usize,
+            state: u32,
+            protect: u32,
+            kind: u32,
+        };
+        extern "kernel32" fn VirtualQuery(address: ?*const anyopaque, region: *Region, len: usize) callconv(.winapi) usize;
+        const RESERVED = 0x2000;
+    };
+    const Probe = struct {
+        /// Bytes at the far end of the thread's stack that are set aside for
+        /// it and not committed.
+        waiting: usize = 0,
+        sum: usize = 0,
+
+        fn run(self: *@This()) void {
+            var here: win.Region = undefined;
+            if (win.VirtualQuery(&here, &here, @sizeOf(win.Region)) == 0) return;
+            var first: win.Region = undefined;
+            if (win.VirtualQuery(here.allocation_base, &first, @sizeOf(win.Region)) == 0) return;
+            if (first.state == win.RESERVED) self.waiting = first.size;
+            self.sum = descend(0, 1024);
+        }
+
+        /// More than 4 MiB of frames: far past what the thread started with.
+        noinline fn descend(depth: usize, limit: usize) usize {
+            var block: [4096]u8 = undefined;
+            @memset(&block, @truncate(depth));
+            std.mem.doNotOptimizeAway(&block);
+            if (depth == limit) return block[0];
+            const below = @call(.never_tail, descend, .{ depth + 1, limit });
+            return below +% block[depth % block.len];
+        }
+    };
+
+    var probe = Probe{};
+    const thread = try std.Thread.spawn(thread_start, Probe.run, .{&probe});
+    thread.join();
+    // With Zig's default all 16 MiB of the stack are committed when the thread
+    // starts, and nothing is left waiting.
+    try std.testing.expect(probe.waiting >= 8 << 20);
+    // What was left waiting was there to be used.
+    try std.testing.expectEqual(@as(usize, 4 * (255 * 256 / 2)), probe.sum);
 }

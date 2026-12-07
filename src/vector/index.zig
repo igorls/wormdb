@@ -1020,7 +1020,7 @@ pub const NamespaceIndex = struct {
             errdefer self.allocator.destroy(queue);
             queue.* = .{};
 
-            const worker = try std.Thread.spawn(.{}, asyncWorkerLoop, .{self});
+            const worker = try std.Thread.spawn(compat.thread_start, asyncWorkerLoop, .{self});
             // Spawn succeeded — publish queue + flag + handle in one burst, then
             // flip async_mode last so enqueue paths can read queue without races.
             self.async_queue = queue;

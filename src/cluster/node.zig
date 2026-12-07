@@ -506,7 +506,7 @@ pub const Cluster = struct {
         });
 
         // Start discovery thread (runs SWIM tick loop)
-        self.discovery_thread = std.Thread.spawn(.{}, discoveryLoop, .{self}) catch |err| {
+        self.discovery_thread = std.Thread.spawn(core.compat.thread_start, discoveryLoop, .{self}) catch |err| {
             std.log.err("cluster: failed to start discovery thread: {s}", .{@errorName(err)});
             self.running.store(false, .release);
             return;

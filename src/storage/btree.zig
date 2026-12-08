@@ -23,6 +23,11 @@ pub const BUCKET_COUNT: usize = 256;
 pub const LEAF_CAP: usize = 64;
 pub const INTERNAL_CAP: usize = 64;
 pub const INLINE_KEY_CAP: usize = 16;
+/// Maximum dynamic range partitions per first-byte bucket group.
+pub const MAX_PARTS: usize = 64;
+/// Key-count threshold at which a hot partition splits its root internal node
+/// into two independent lock domains.
+pub const SPLIT_THRESHOLD: usize = 1024;
 
 pub const Cut = enum { first, last };
 
@@ -379,14 +384,43 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             idx: usize,
         };
 
-        /// Single-bucket ordered B+Tree protected by a compact `RwLock`.
+        /// Single-partition ordered B+Tree protected by a cache-line-aligned `RwLock`.
         pub const BucketTree = struct {
-            lock: compat.RwLock = .{},
+            lock: compat.RwLock align(64) = .{},
             root: ?*NodeHeader = null,
             first_leaf: ?*LeafNode = null,
             last_leaf: ?*LeafNode = null,
             len: usize = 0,
+            next_split_len: usize = SPLIT_THRESHOLD,
+            /// Monotonic epoch bumped under `lock` whenever this partition splits.
+            /// Allows lock-free `BucketGroup.dir` readers/writers to verify under
+            /// `lock` that their routed partition has not split since `dir` was loaded.
+            split_epoch: u32 = 0,
             bulk_loading: bool = false,
+
+            pub inline fn canSplitLocked(self: *const BucketTree) bool {
+                if (self.len < self.next_split_len) return false;
+                const root_hdr = self.root orelse return false;
+                if (root_hdr.kind != .internal) return false;
+                return asInternal(root_hdr).hdr.count >= 3;
+            }
+
+            fn leftmostLeaf(hdr: *NodeHeader) *LeafNode {
+                var cur = hdr;
+                while (cur.kind == .internal) {
+                    cur = asInternal(cur).children[0];
+                }
+                return asLeaf(cur);
+            }
+
+            fn rightmostLeaf(hdr: *NodeHeader) *LeafNode {
+                var cur = hdr;
+                while (cur.kind == .internal) {
+                    const node = asInternal(cur);
+                    cur = node.children[node.hdr.count];
+                }
+                return asLeaf(cur);
+            }
 
             pub fn deinit(self: *BucketTree, allocator: std.mem.Allocator) void {
                 if (self.bulk_loading) {
@@ -852,6 +886,9 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                         } else break;
                     }
                 }
+                if (self.len == 0) {
+                    self.next_split_len = SPLIT_THRESHOLD;
+                }
                 return true;
             }
 
@@ -1029,13 +1066,326 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             }
         };
 
+        /// Immutable published snapshot of a split `BucketGroup`'s range directory.
+        /// Once stored in `BucketGroup.dir`, a `SplitDir` is never mutated and
+        /// stays valid until `BucketGroup.deinit`, enabling zero-lock, zero-atomic-RMW
+        /// partition routing on every hot-path insert, delete, and scan.
+        pub const SplitDir = struct {
+            part_count: usize = 1,
+            epoch: u32 = 0,
+            sep_p8: [MAX_PARTS - 1]u64 = undefined,
+            seps: [MAX_PARTS - 1][]const u8 = undefined,
+            parts: [MAX_PARTS]*BucketTree = undefined,
+
+            pub fn partIndexForKey(self: *const SplitDir, p8: u64, key: []const u8) usize {
+                var lo: usize = 0;
+                var hi: usize = self.part_count - 1;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const mp = self.sep_p8[mid];
+                    if (mp < p8) {
+                        lo = mid + 1;
+                    } else if (mp > p8) {
+                        hi = mid;
+                    } else {
+                        if (std.mem.order(u8, self.seps[mid], key) != .gt) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+                return lo;
+            }
+
+            pub fn prefixPartRange(self: *const SplitDir, prefix: []const u8, after: ?[]const u8) PartRange {
+                const n = self.part_count - 1;
+                var lo_p: usize = 0;
+                var hi_p: usize = n;
+                if (prefix.len > 0) {
+                    var lo: usize = 0;
+                    var hi: usize = n;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        if (prefixCompare(self.seps[mid], prefix) == .lt) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo_p = lo;
+
+                    var lo2: usize = lo_p;
+                    var hi2: usize = n;
+                    while (lo2 < hi2) {
+                        const mid = lo2 + (hi2 - lo2) / 2;
+                        if (prefixCompare(self.seps[mid], prefix) != .gt) {
+                            lo2 = mid + 1;
+                        } else {
+                            hi2 = mid;
+                        }
+                    }
+                    hi_p = lo2;
+                }
+
+                if (after) |cursor| {
+                    if (prefix.len == 0 or std.mem.order(u8, cursor, prefix) != .lt) {
+                        const cp = self.partIndexForKey(loadPrefix8(cursor), cursor);
+                        if (cp > lo_p) lo_p = cp;
+                    }
+                }
+
+                if (lo_p > hi_p) return .{ .lo = 0, .hi = 0, .empty = true };
+                return .{ .lo = lo_p, .hi = hi_p };
+            }
+        };
+
+        /// Cold ownership arena allocated lazily on the first split of a hot bucket.
+        /// Keeps all retired `SplitDir` snapshots, owned separator buffers, and extra
+        /// `BucketTree` allocations alive until `BucketGroup.deinit`.
+        const SplitMeta = struct {
+            owned_seps: [MAX_PARTS - 1]OwnedKeyBytes = undefined,
+            owned_sep_count: usize = 0,
+            owned_parts: [MAX_PARTS - 1]*BucketTree = undefined,
+            owned_part_count: usize = 0,
+            retired_dirs: [MAX_PARTS]*SplitDir = undefined,
+            retired_dir_count: usize = 0,
+        };
+
+        pub const DirSnapshot = struct {
+            dir: ?*const SplitDir,
+            epoch: u32,
+            part_count: usize,
+
+            pub inline fn partAt(self: DirSnapshot, g: *BucketGroup, idx: usize) *BucketTree {
+                if (self.dir) |d| return d.parts[idx];
+                return &g.first_part;
+            }
+
+            pub inline fn partForKey(self: DirSnapshot, g: *BucketGroup, p8: u64, key: []const u8) *BucketTree {
+                if (self.dir) |d| return d.parts[d.partIndexForKey(p8, key)];
+                return &g.first_part;
+            }
+
+            pub inline fn prefixPartRange(self: DirSnapshot, prefix: []const u8, after: ?[]const u8) PartRange {
+                if (self.dir) |d| return d.prefixPartRange(prefix, after);
+                return .{ .lo = 0, .hi = 0 };
+            }
+        };
+
+        pub const PartRange = struct {
+            lo: usize,
+            hi: usize,
+            empty: bool = false,
+        };
+
+        /// Dynamic range-partitioned bucket group for one first-byte prefix.
+        /// Starts as a single inline `BucketTree` (`dir == null`, zero extra heap
+        /// allocation) and dynamically splits hot root `InternalNode`s into up to
+        /// `MAX_PARTS` independently locked `BucketTree` partitions.
+        ///
+        /// Hot-path readers and writers load `dir` with a single `.acquire` read
+        /// (zero `RwLock`, zero cross-core atomic RMW on the bucket group) and
+        /// verify `p.split_epoch <= snap.epoch` under `p.lock`.
+        ///
+        /// Lock order: `shard.mutex -> split_mu -> part.lock`.
+        pub const BucketGroup = struct {
+            dir: std.atomic.Value(?*const SplitDir) align(64) = std.atomic.Value(?*const SplitDir).init(null),
+            split_mu: compat.Mutex align(64) = .{},
+            split_meta: ?*SplitMeta = null,
+            first_part: BucketTree = .{},
+
+            pub fn deinit(self: *BucketGroup, allocator: std.mem.Allocator) void {
+                self.first_part.deinit(allocator);
+                if (self.split_meta) |meta| {
+                    for (0..meta.owned_sep_count) |i| {
+                        meta.owned_seps[i].deinit(allocator);
+                    }
+                    for (0..meta.owned_part_count) |i| {
+                        meta.owned_parts[i].deinit(allocator);
+                        allocator.destroy(meta.owned_parts[i]);
+                    }
+                    for (0..meta.retired_dir_count) |i| {
+                        allocator.destroy(meta.retired_dirs[i]);
+                    }
+                    allocator.destroy(meta);
+                    self.split_meta = null;
+                }
+                self.dir.store(null, .monotonic);
+            }
+
+            pub inline fn snapshotDir(self: *const BucketGroup) DirSnapshot {
+                if (self.dir.load(.acquire)) |d| {
+                    return .{ .dir = d, .epoch = d.epoch, .part_count = d.part_count };
+                }
+                return .{ .dir = null, .epoch = 0, .part_count = 1 };
+            }
+
+            pub fn splitPartitionForKeyLocked(self: *BucketGroup, allocator: std.mem.Allocator, p8: u64, key: []const u8) !void {
+                const cur_dir = self.dir.load(.monotonic);
+                const part_idx: usize = if (cur_dir) |d| d.partIndexForKey(p8, key) else 0;
+                try self.splitPartitionAtLocked(allocator, part_idx, true);
+            }
+
+            pub fn splitPartitionAtLocked(
+                self: *BucketGroup,
+                allocator: std.mem.Allocator,
+                part_idx: usize,
+                lock_part: bool,
+            ) !void {
+                const cur_dir = self.dir.load(.monotonic);
+                const old_count: usize = if (cur_dir) |d| d.part_count else 1;
+                if (old_count >= MAX_PARTS) return;
+                const old_epoch: u32 = if (cur_dir) |d| d.epoch else 0;
+                const left_part: *BucketTree = if (cur_dir) |d| d.parts[part_idx] else &self.first_part;
+
+                if (lock_part) left_part.lock.lock();
+                defer if (lock_part) left_part.lock.unlock();
+
+                if (!left_part.canSplitLocked()) return;
+                const root_hdr = left_part.root orelse return;
+                const root = asInternal(root_hdr);
+                const n_seps: usize = root.hdr.count;
+                if (n_seps < 3) return;
+
+                // Allocate everything BEFORE mutating any pointer so OOM leaves
+                // the entire bucket group untouched with zero leaks.
+                var alloc_meta: ?*SplitMeta = null;
+                errdefer if (alloc_meta) |m| allocator.destroy(m);
+                const meta: *SplitMeta = self.split_meta orelse blk: {
+                    const m = try allocator.create(SplitMeta);
+                    m.* = .{};
+                    alloc_meta = m;
+                    break :blk m;
+                };
+
+                const new_dir = try allocator.create(SplitDir);
+                errdefer allocator.destroy(new_dir);
+
+                const right_part = try allocator.create(BucketTree);
+                errdefer allocator.destroy(right_part);
+
+                const right_root = try allocator.create(InternalNode);
+                errdefer allocator.destroy(right_root);
+
+                // ── Infallible from here on ──────────────────────────────────
+                const mid: usize = n_seps / 2;
+                const rn: usize = n_seps - mid - 1;
+                const promo_p8 = root.prefix8[mid];
+                const promo_key = root.keys[mid];
+
+                const left_last = BucketTree.rightmostLeaf(root.children[mid]);
+                const right_first = BucketTree.leftmostLeaf(root.children[mid + 1]);
+                std.debug.assert(left_last.next == right_first);
+                std.debug.assert(right_first.prev == left_last);
+
+                right_root.* = .{
+                    .hdr = .{ .kind = .internal, .count = @intCast(rn), .subtree_count = 0 },
+                };
+                @memcpy(right_root.prefix8[0..rn], root.prefix8[mid + 1 .. n_seps]);
+                @memcpy(right_root.keys[0..rn], root.keys[mid + 1 .. n_seps]);
+                @memcpy(right_root.children[0 .. rn + 1], root.children[mid + 1 .. n_seps + 1]);
+
+                var lsum: u32 = 0;
+                for (root.children[0 .. mid + 1]) |ch| lsum += ch.subtree_count;
+                var rsum: u32 = 0;
+                for (right_root.children[0 .. rn + 1]) |ch| rsum += ch.subtree_count;
+                std.debug.assert(@as(usize, lsum) + @as(usize, rsum) == left_part.len);
+
+                const new_epoch = old_epoch + 1;
+
+                root.hdr.count = @intCast(mid);
+                root.hdr.subtree_count = lsum;
+                right_root.hdr.subtree_count = rsum;
+
+                const old_last_leaf = left_part.last_leaf;
+                left_last.next = null;
+                right_first.prev = null;
+
+                left_part.last_leaf = left_last;
+                left_part.len = lsum;
+                left_part.next_split_len = @max(SPLIT_THRESHOLD, @as(usize, lsum) + SPLIT_THRESHOLD / 2);
+                left_part.split_epoch = new_epoch;
+
+                right_part.* = .{
+                    .root = right_root.asHeader(),
+                    .first_leaf = right_first,
+                    .last_leaf = old_last_leaf,
+                    .len = rsum,
+                    .next_split_len = @max(SPLIT_THRESHOLD, @as(usize, rsum) + SPLIT_THRESHOLD / 2),
+                    .split_epoch = new_epoch,
+                };
+
+                // Record ownership in cold SplitMeta (freed only on BucketGroup.deinit).
+                const sep_slot = meta.owned_sep_count;
+                meta.owned_seps[sep_slot] = promo_key;
+                meta.owned_sep_count += 1;
+                const sep_slice = meta.owned_seps[sep_slot].slice();
+
+                meta.owned_parts[meta.owned_part_count] = right_part;
+                meta.owned_part_count += 1;
+                meta.retired_dirs[meta.retired_dir_count] = new_dir;
+                meta.retired_dir_count += 1;
+
+                // Build the new immutable SplitDir snapshot.
+                new_dir.* = .{
+                    .part_count = old_count + 1,
+                    .epoch = new_epoch,
+                };
+                if (cur_dir) |old_d| {
+                    const old_seps = old_count - 1;
+                    @memcpy(new_dir.sep_p8[0..part_idx], old_d.sep_p8[0..part_idx]);
+                    @memcpy(new_dir.seps[0..part_idx], old_d.seps[0..part_idx]);
+                    new_dir.sep_p8[part_idx] = promo_p8;
+                    new_dir.seps[part_idx] = sep_slice;
+                    if (part_idx < old_seps) {
+                        @memcpy(new_dir.sep_p8[part_idx + 1 .. old_seps + 1], old_d.sep_p8[part_idx..old_seps]);
+                        @memcpy(new_dir.seps[part_idx + 1 .. old_seps + 1], old_d.seps[part_idx..old_seps]);
+                    }
+                    @memcpy(new_dir.parts[0 .. part_idx + 1], old_d.parts[0 .. part_idx + 1]);
+                    new_dir.parts[part_idx + 1] = right_part;
+                    if (part_idx + 1 < old_count) {
+                        @memcpy(new_dir.parts[part_idx + 2 .. old_count + 1], old_d.parts[part_idx + 1 .. old_count]);
+                    }
+                } else {
+                    new_dir.sep_p8[0] = promo_p8;
+                    new_dir.seps[0] = sep_slice;
+                    new_dir.parts[0] = &self.first_part;
+                    new_dir.parts[1] = right_part;
+                }
+
+                self.split_meta = meta;
+                // Publish BEFORE releasing `left_part.lock` so any waiter that sees
+                // `left_part.split_epoch == new_epoch` is guaranteed to load `new_dir`.
+                self.dir.store(new_dir, .release);
+            }
+
+            pub fn rebalanceBulkUnlocked(self: *BucketGroup, allocator: std.mem.Allocator) !void {
+                while (true) {
+                    const snap = self.snapshotDir();
+                    if (snap.part_count >= MAX_PARTS) break;
+                    var best_idx: ?usize = null;
+                    var best_len: usize = 0;
+                    for (0..snap.part_count) |pi| {
+                        const p = snap.partAt(self, pi);
+                        if (p.canSplitLocked() and p.len > best_len) {
+                            best_len = p.len;
+                            best_idx = pi;
+                        }
+                    }
+                    const target = best_idx orelse break;
+                    try self.splitPartitionAtLocked(allocator, target, false);
+                }
+            }
+        };
+
         allocator: std.mem.Allocator,
         empty_lock: compat.RwLock = .{},
         has_empty: bool = false,
         empty_value: Value = undefined,
         empty_shard: u8 = 0,
         empty_hash: u64 = 0,
-        buckets: [BUCKET_COUNT]BucketTree,
+        buckets: [BUCKET_COUNT]BucketGroup,
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{
@@ -1045,7 +1395,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
         }
 
         pub fn deinit(self: *Self) void {
-            for (&self.buckets) |*b| b.deinit(self.allocator);
+            for (&self.buckets) |*g| g.deinit(self.allocator);
         }
 
         pub fn insert(self: *Self, key: []const u8, value: Value, shard_idx: usize) !void {
@@ -1059,10 +1409,30 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 self.empty_hash = kh;
                 return;
             }
-            const b = &self.buckets[key[0]];
-            b.lock.lock();
-            defer b.lock.unlock();
-            try b.insertLocked(self.allocator, key, value, kh, @intCast(shard_idx));
+            const p8 = loadPrefix8(key);
+            const g = &self.buckets[key[0]];
+            var attempted_split = false;
+            while (true) {
+                const snap = g.snapshotDir();
+                const p = snap.partForKey(g, p8, key);
+                p.lock.lock();
+                if (p.split_epoch > snap.epoch) {
+                    p.lock.unlock();
+                    continue;
+                }
+                if (!attempted_split and snap.part_count < MAX_PARTS and p.canSplitLocked()) {
+                    p.lock.unlock();
+                    attempted_split = true;
+                    if (g.split_mu.tryLock()) {
+                        defer g.split_mu.unlock();
+                        try g.splitPartitionForKeyLocked(self.allocator, p8, key);
+                    }
+                    continue;
+                }
+                defer p.lock.unlock();
+                try p.insertLocked(self.allocator, key, value, kh, @intCast(shard_idx));
+                return;
+            }
         }
 
         /// Single-threaded bulk append for sorted `loadSnapshot` ingestion.
@@ -1079,13 +1449,22 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 self.empty_hash = key_hash;
                 return;
             }
-            try self.buckets[key[0]].appendBulkUnlocked(self.allocator, key, value, key_hash, @intCast(shard_idx));
+            const g = &self.buckets[key[0]];
+            const snap = g.snapshotDir();
+            if (snap.part_count == 1) {
+                try g.first_part.appendBulkUnlocked(self.allocator, key, value, key_hash, @intCast(shard_idx));
+            } else {
+                const p8 = loadPrefix8(key);
+                const p = snap.partForKey(g, p8, key);
+                try p.insertLocked(self.allocator, key, value, key_hash, @intCast(shard_idx));
+            }
         }
 
         pub fn finishBulkLoad(self: *Self) !void {
-            for (&self.buckets) |*b| {
-                if (b.bulk_loading) {
-                    try b.finishBulkUnlocked(self.allocator);
+            for (&self.buckets) |*g| {
+                if (g.first_part.bulk_loading) {
+                    try g.first_part.finishBulkUnlocked(self.allocator);
+                    try g.rebalanceBulkUnlocked(self.allocator);
                 }
             }
         }
@@ -1097,10 +1476,20 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 if (self.has_empty) self.empty_value = value;
                 return;
             }
-            const b = &self.buckets[key[0]];
-            b.lock.lock();
-            defer b.lock.unlock();
-            b.replaceValueLocked(self.allocator, key, value);
+            const p8 = loadPrefix8(key);
+            const g = &self.buckets[key[0]];
+            while (true) {
+                const snap = g.snapshotDir();
+                const p = snap.partForKey(g, p8, key);
+                p.lock.lock();
+                if (p.split_epoch > snap.epoch) {
+                    p.lock.unlock();
+                    continue;
+                }
+                defer p.lock.unlock();
+                p.replaceValueLocked(self.allocator, key, value);
+                return;
+            }
         }
 
         pub fn remove(self: *Self, key: []const u8) void {
@@ -1110,18 +1499,26 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 self.has_empty = false;
                 return;
             }
-            const b = &self.buckets[key[0]];
-            b.lock.lock();
-            defer b.lock.unlock();
-            _ = b.removeLocked(self.allocator, key);
+            const p8 = loadPrefix8(key);
+            const g = &self.buckets[key[0]];
+            while (true) {
+                const snap = g.snapshotDir();
+                const p = snap.partForKey(g, p8, key);
+                p.lock.lock();
+                if (p.split_epoch > snap.epoch) {
+                    p.lock.unlock();
+                    continue;
+                }
+                defer p.lock.unlock();
+                _ = p.removeLocked(self.allocator, key);
+                return;
+            }
         }
 
         pub fn countPrefix(self: *Self, prefix: []const u8) usize {
             if (prefix.len > 0) {
-                const b = &self.buckets[prefix[0]];
-                b.lock.lockShared();
-                defer b.lock.unlockShared();
-                return b.countPrefixRangeLocked(prefix);
+                const g = &self.buckets[prefix[0]];
+                return countGroup(g, prefix);
             }
             var total: usize = 0;
             {
@@ -1129,33 +1526,66 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 defer self.empty_lock.unlockShared();
                 if (self.has_empty) total += 1;
             }
-            for (&self.buckets) |*b| {
-                b.lock.lockShared();
-                total += b.len;
-                b.lock.unlockShared();
+            for (&self.buckets) |*g| {
+                total += countGroup(g, "");
             }
             return total;
         }
 
+        fn countGroup(g: *BucketGroup, prefix: []const u8) usize {
+            retry: while (true) {
+                const snap = g.snapshotDir();
+                const pr = snap.prefixPartRange(prefix, null);
+                if (pr.empty) return 0;
+                var total: usize = 0;
+                for (pr.lo .. pr.hi + 1) |pi| {
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    if (p.split_epoch > snap.epoch) {
+                        p.lock.unlockShared();
+                        continue :retry;
+                    }
+                    total += if (prefix.len == 0) p.len else p.countPrefixRangeLocked(prefix);
+                    p.lock.unlockShared();
+                }
+                return total;
+            }
+        }
+
         pub fn hasPrefix(self: *Self, prefix: []const u8) bool {
             if (prefix.len > 0) {
-                const b = &self.buckets[prefix[0]];
-                b.lock.lockShared();
-                defer b.lock.unlockShared();
-                return b.hasPrefixLocked(prefix);
+                const g = &self.buckets[prefix[0]];
+                return hasPrefixGroup(g, prefix);
             }
             {
                 self.empty_lock.lockShared();
                 defer self.empty_lock.unlockShared();
                 if (self.has_empty) return true;
             }
-            for (&self.buckets) |*b| {
-                b.lock.lockShared();
-                const non_empty = b.len > 0;
-                b.lock.unlockShared();
-                if (non_empty) return true;
+            for (&self.buckets) |*g| {
+                if (hasPrefixGroup(g, "")) return true;
             }
             return false;
+        }
+
+        fn hasPrefixGroup(g: *BucketGroup, prefix: []const u8) bool {
+            retry: while (true) {
+                const snap = g.snapshotDir();
+                const pr = snap.prefixPartRange(prefix, null);
+                if (pr.empty) return false;
+                for (pr.lo .. pr.hi + 1) |pi| {
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    if (p.split_epoch > snap.epoch) {
+                        p.lock.unlockShared();
+                        continue :retry;
+                    }
+                    const found = if (prefix.len == 0) p.len > 0 else p.hasPrefixLocked(prefix);
+                    p.lock.unlockShared();
+                    if (found) return true;
+                }
+                return false;
+            }
         }
 
         /// Lock-decoupled range collector (never touches shard locks).
@@ -1169,10 +1599,8 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             out: *CollectedKeys,
         ) !void {
             if (prefix.len > 0) {
-                const b = &self.buckets[prefix[0]];
-                b.lock.lockShared();
-                defer b.lock.unlockShared();
-                try collectBucketLocked(b, allocator, prefix, after, limit, cut, out);
+                const g = &self.buckets[prefix[0]];
+                try collectGroup(g, allocator, prefix, after, limit, cut, out);
                 return;
             }
 
@@ -1184,11 +1612,9 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     if (after) |cursor| {
                         if (cursor.len > 0 and bi < cursor[0]) break;
                     }
-                    const b = &self.buckets[bi];
-                    b.lock.lockShared();
-                    defer b.lock.unlockShared();
+                    const g = &self.buckets[bi];
                     const before = out.refs().len;
-                    try collectBucketDescLocked(b, allocator, "", after, remaining, out);
+                    try collectGroupDesc(g, allocator, "", after, remaining, out);
                     remaining -= (out.refs().len - before);
                 }
                 if (remaining > 0 and after == null) {
@@ -1216,17 +1642,15 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             }
             const start_b: usize = if (after) |c| (if (c.len > 0) c[0] else 0) else 0;
             for (start_b..BUCKET_COUNT) |bi| {
-                const b = &self.buckets[bi];
-                b.lock.lockShared();
-                defer b.lock.unlockShared();
+                const g = &self.buckets[bi];
                 const rem = if (limit == 0) 0 else limit - out.refs().len;
-                try collectBucketAscLocked(b, allocator, "", after, rem, out);
+                try collectGroupAsc(g, allocator, "", after, rem, out);
                 if (limit > 0 and out.refs().len >= limit) return;
             }
         }
 
-        fn collectBucketLocked(
-            b: *const BucketTree,
+        fn collectGroup(
+            g: *BucketGroup,
             allocator: std.mem.Allocator,
             prefix: []const u8,
             after: ?[]const u8,
@@ -1235,10 +1659,93 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             out: *CollectedKeys,
         ) !void {
             if (limit > 0 and cut == .last) {
-                try collectBucketDescLocked(b, allocator, prefix, after, limit, out);
+                try collectGroupDesc(g, allocator, prefix, after, limit, out);
                 out.reverseRefs();
             } else {
-                try collectBucketAscLocked(b, allocator, prefix, after, limit, out);
+                try collectGroupAsc(g, allocator, prefix, after, limit, out);
+            }
+        }
+
+        fn truncateCollected(out: *CollectedKeys, refs_mark: usize, bytes_mark: usize) void {
+            if (out.use_heap_refs) {
+                out.refs_heap.items.len = refs_mark;
+            } else {
+                out.refs_len = refs_mark;
+            }
+            if (out.use_heap_bytes) {
+                out.bytes_heap.items.len = bytes_mark;
+            } else {
+                out.bytes_len = bytes_mark;
+            }
+        }
+
+        fn collectGroupAsc(
+            g: *BucketGroup,
+            allocator: std.mem.Allocator,
+            prefix: []const u8,
+            after: ?[]const u8,
+            limit: usize,
+            out: *CollectedKeys,
+        ) !void {
+            const refs_mark = out.refs().len;
+            const bytes_mark = if (out.use_heap_bytes) out.bytes_heap.items.len else out.bytes_len;
+            retry: while (true) {
+                const snap = g.snapshotDir();
+                const pr = snap.prefixPartRange(prefix, after);
+                if (pr.empty) return;
+                var taken: usize = 0;
+                for (pr.lo .. pr.hi + 1) |pi| {
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    if (p.split_epoch > snap.epoch) {
+                        p.lock.unlockShared();
+                        truncateCollected(out, refs_mark, bytes_mark);
+                        continue :retry;
+                    }
+                    defer p.lock.unlockShared();
+                    const rem = if (limit == 0) 0 else limit - taken;
+                    const before = out.refs().len;
+                    const stopped_past = try collectBucketAscLocked(p, allocator, prefix, after, rem, out);
+                    taken += out.refs().len - before;
+                    if (stopped_past or (limit > 0 and taken >= limit)) return;
+                }
+                return;
+            }
+        }
+
+        fn collectGroupDesc(
+            g: *BucketGroup,
+            allocator: std.mem.Allocator,
+            prefix: []const u8,
+            after: ?[]const u8,
+            limit: usize,
+            out: *CollectedKeys,
+        ) !void {
+            const refs_mark = out.refs().len;
+            const bytes_mark = if (out.use_heap_bytes) out.bytes_heap.items.len else out.bytes_len;
+            retry: while (true) {
+                const snap = g.snapshotDir();
+                const pr = snap.prefixPartRange(prefix, after);
+                if (pr.empty) return;
+                var taken: usize = 0;
+                var pi: usize = pr.hi + 1;
+                while (pi > pr.lo) {
+                    pi -= 1;
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    if (p.split_epoch > snap.epoch) {
+                        p.lock.unlockShared();
+                        truncateCollected(out, refs_mark, bytes_mark);
+                        continue :retry;
+                    }
+                    defer p.lock.unlockShared();
+                    const rem = if (limit == 0) 0 else limit - taken;
+                    const before = out.refs().len;
+                    const stopped_past = try collectBucketDescLocked(p, allocator, prefix, after, rem, out);
+                    taken += out.refs().len - before;
+                    if (stopped_past or (limit > 0 and taken >= limit)) return;
+                }
+                return;
             }
         }
 
@@ -1249,8 +1756,8 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             after: ?[]const u8,
             limit: usize,
             out: *CollectedKeys,
-        ) !void {
-            const start = b.seekFirst(prefix, after) orelse return;
+        ) !bool {
+            const start = b.seekFirst(prefix, after) orelse return false;
             var leaf: ?*LeafNode = start.leaf;
             var idx = start.idx;
             var taken: usize = 0;
@@ -1258,14 +1765,15 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 while (idx < lf.hdr.count) : (idx += 1) {
                     const slot = &lf.slots[idx];
                     const k = slot.key.slice();
-                    if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return;
+                    if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return true;
                     try out.append(allocator, k, slot.key_hash, slot.shard_idx);
                     taken += 1;
-                    if (limit > 0 and taken >= limit) return;
+                    if (limit > 0 and taken >= limit) return true;
                 }
                 leaf = lf.next;
                 idx = 0;
             }
+            return false;
         }
 
         fn collectBucketDescLocked(
@@ -1275,8 +1783,8 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
             after: ?[]const u8,
             limit: usize,
             out: *CollectedKeys,
-        ) !void {
-            const start = b.seekLast(prefix, after) orelse return;
+        ) !bool {
+            const start = b.seekLast(prefix, after) orelse return false;
             var leaf: ?*LeafNode = start.leaf;
             var idx = start.idx;
             var taken: usize = 0;
@@ -1284,13 +1792,13 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                 while (true) {
                     const slot = &lf.slots[idx];
                     const k = slot.key.slice();
-                    if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return;
+                    if (prefix.len > 0 and !std.mem.startsWith(u8, k, prefix)) return true;
                     if (after) |cursor| {
-                        if (std.mem.order(u8, k, cursor) != .gt) return;
+                        if (std.mem.order(u8, k, cursor) != .gt) return true;
                     }
                     try out.append(allocator, k, slot.key_hash, slot.shard_idx);
                     taken += 1;
-                    if (limit > 0 and taken >= limit) return;
+                    if (limit > 0 and taken >= limit) return true;
                     if (idx == 0) break;
                     idx -= 1;
                 }
@@ -1300,6 +1808,7 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     idx = prev_lf.hdr.count - 1;
                 }
             }
+            return false;
         }
 
         /// Iterate every entry in global ascending order for `writeSnapshot`,
@@ -1316,15 +1825,23 @@ pub fn OrderedIndex(comptime Value: type, comptime borrow_long_leaf_keys: bool) 
                     try cb(ctx, self.empty_value);
                 }
             }
-            for (&self.buckets) |*b| {
-                b.lock.lockShared();
-                defer b.lock.unlockShared();
-                var leaf = b.first_leaf;
-                while (leaf) |lf| {
-                    for (lf.slots[0..lf.hdr.count]) |*s| {
-                        try cb(ctx, s.value);
+            for (&self.buckets) |*g| {
+                // `writeSnapshot` holds every shard lock so no splits can race here,
+                // and `split_mu` guards against any hypothetical non-shard caller.
+                g.split_mu.lock();
+                defer g.split_mu.unlock();
+                const snap = g.snapshotDir();
+                for (0..snap.part_count) |pi| {
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    defer p.lock.unlockShared();
+                    var leaf = p.first_leaf;
+                    while (leaf) |lf| {
+                        for (lf.slots[0..lf.hdr.count]) |*s| {
+                            try cb(ctx, s.value);
+                        }
+                        leaf = lf.next;
                     }
-                    leaf = lf.next;
                 }
             }
         }
@@ -1452,28 +1969,48 @@ test "OrderedIndex insert leaves the tree untouched when an allocation fails" {
 
     const Check = struct {
         fn run(idx: *Idx, all_keys: []const []const u8, present: []const usize) !void {
-            const b = &idx.buckets['k'];
-            try testing.expectEqual(present.len, b.len);
+            const g = &idx.buckets['k'];
+            const snap = g.snapshotDir();
+            var total_len: usize = 0;
+            for (0..snap.part_count) |pi| {
+                total_len += snap.partAt(g, pi).len;
+            }
+            try testing.expectEqual(present.len, total_len);
             try testing.expectEqual(present.len, idx.countPrefix("k"));
 
-            // The leaf chain holds exactly the present keys, in strictly ascending order.
+            // Across all range partitions, the leaf chains hold exactly the present keys
+            // in strictly ascending global order and respect every partition separator.
             var chained: usize = 0;
             var prev: ?[]const u8 = null;
-            var leaf = b.first_leaf;
-            while (leaf) |lf| : (leaf = lf.next) {
-                for (lf.slots[0..lf.hdr.count]) |*s| {
-                    const k = s.key.slice();
-                    if (prev) |p| try testing.expect(std.mem.order(u8, p, k) == .lt);
-                    prev = k;
-                    chained += 1;
+            for (0..snap.part_count) |pi| {
+                const p = snap.partAt(g, pi);
+                var p_chained: usize = 0;
+                var leaf = p.first_leaf;
+                while (leaf) |lf| : (leaf = lf.next) {
+                    for (lf.slots[0..lf.hdr.count]) |*s| {
+                        const k = s.key.slice();
+                        if (prev) |pr| try testing.expect(std.mem.order(u8, pr, k) == .lt);
+                        if (pi > 0) {
+                            try testing.expect(std.mem.order(u8, k, snap.dir.?.seps[pi - 1]) != .lt);
+                        }
+                        if (pi + 1 < snap.part_count) {
+                            try testing.expect(std.mem.order(u8, k, snap.dir.?.seps[pi]) == .lt);
+                        }
+                        prev = k;
+                        chained += 1;
+                        p_chained += 1;
+                    }
                 }
+                try testing.expectEqual(p.len, p_chained);
             }
             try testing.expectEqual(present.len, chained);
 
-            // Every present key is reachable by descending from the root.
+            // Every present key is reachable by routing through BucketGroup -> partition root.
             for (present) |ki| {
-                const pos = b.seekFirst(all_keys[ki], null) orelse return error.TestUnexpectedResult;
-                try testing.expectEqualStrings(all_keys[ki], pos.leaf.slots[pos.idx].key.slice());
+                const k = all_keys[ki];
+                const p = snap.partForKey(g, loadPrefix8(k), k);
+                const pos = p.seekFirst(k, null) orelse return error.TestUnexpectedResult;
+                try testing.expectEqualStrings(k, pos.leaf.slots[pos.idx].key.slice());
                 try testing.expectEqual(ki, pos.leaf.slots[pos.idx].value);
             }
         }
@@ -1500,6 +2037,70 @@ test "OrderedIndex insert leaves the tree untouched when an allocation fails" {
         try Check.run(&idx, keys, order);
         if (!failed) break;
     }
-    // The workload must have exercised leaf, internal and root splits.
+    // The workload must have exercised leaf, internal, root, and partition splits.
     try testing.expect(fail_index > 100);
+}
+
+test "OrderedIndex multi-threaded shared-prefix inserts and concurrent range scans" {
+    const testing = std.testing;
+    const Idx = OrderedIndex(usize, false);
+    var idx = Idx.init(testing.allocator);
+    defer idx.deinit();
+
+    const WRITERS: usize = 4;
+    const PER_WRITER: usize = 1_500;
+    const TOTAL: usize = WRITERS * PER_WRITER;
+
+    var done = std.atomic.Value(bool).init(false);
+
+    const Writer = struct {
+        fn run(tree: *Idx, tid: usize) void {
+            var kb: [64]u8 = undefined;
+            for (0..PER_WRITER) |i| {
+                const mix = (@as(u64, tid + 1) *% 0x9e3779b97f4a7c15) ^ (@as(u64, i) *% 0xbf58476d1ce4e5b9);
+                const k = std.fmt.bufPrint(&kb, "shared:ns:{x:0>16}:{d:0>4}:{d:0>2}", .{ mix, i, tid }) catch unreachable;
+                tree.insert(k, tid * PER_WRITER + i, (i + tid) & 255) catch unreachable;
+            }
+        }
+    };
+
+    const Reader = struct {
+        fn run(tree: *Idx, stop: *std.atomic.Value(bool), alloc: std.mem.Allocator) void {
+            var out = CollectedKeys{};
+            defer out.deinit(alloc);
+            while (!stop.load(.acquire)) {
+                out.clear();
+                tree.collectRange(alloc, "shared:ns:", null, 32, .last, &out) catch unreachable;
+                const refs = out.refs();
+                if (refs.len >= 2) {
+                    for (1..refs.len) |j| {
+                        const a = out.keySlice(refs[j - 1]);
+                        const b = out.keySlice(refs[j]);
+                        std.debug.assert(std.mem.order(u8, a, b) == .lt);
+                    }
+                }
+                _ = tree.countPrefix("shared:ns:");
+            }
+        }
+    };
+
+    var r_th = try std.Thread.spawn(.{}, Reader.run, .{ &idx, &done, testing.allocator });
+    var w_th: [WRITERS]std.Thread = undefined;
+    for (0..WRITERS) |tid| {
+        w_th[tid] = try std.Thread.spawn(.{}, Writer.run, .{ &idx, tid });
+    }
+    for (&w_th) |*th| th.join();
+    done.store(true, .release);
+    r_th.join();
+
+    try testing.expectEqual(TOTAL, idx.countPrefix("shared:ns:"));
+    try testing.expect(idx.buckets['s'].snapshotDir().part_count >= 2);
+
+    var all = CollectedKeys{};
+    defer all.deinit(testing.allocator);
+    try idx.collectRange(testing.allocator, "shared:ns:", null, 0, .first, &all);
+    try testing.expectEqual(TOTAL, all.refs().len);
+    for (1..all.refs().len) |i| {
+        try testing.expect(std.mem.order(u8, all.keySlice(all.refs()[i - 1]), all.keySlice(all.refs()[i])) == .lt);
+    }
 }

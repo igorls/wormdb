@@ -44,35 +44,113 @@ fn computeInternal(
     if (first_limit != null and first_limit.? == 0) {
         return .{
             .entry_count = 0,
-            .root = try merkleRoot(allocator, prefix, &.{}),
+            .root = emptyRoot(prefix),
+        };
+    }
+
+    // Zero-copy streaming fast path when no frozen SST overlay is mounted:
+    // `store.scanPrefixCallback` walks `OrderedIndex` in strict global ascending
+    // order without copying keys/values or allocating a leaf buffer. An O(log N)
+    // `[64]Hash` binary carry stack folds the exact same Merkle tree as `merkleRoot`.
+    if (store.sst_count == 0) {
+        const StreamState = struct {
+            acc: MerkleAccumulator = .{},
+            limit: ?usize,
+
+            fn onEntry(
+                raw: *anyopaque,
+                key: []const u8,
+                value: []const u8,
+                timestamp: u64,
+                is_worm: bool,
+            ) Store.ScanAction {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.acc.push(leafHashFields(key, value, timestamp, is_worm));
+                if (self.limit) |lim| {
+                    if (self.acc.count >= lim) return .stop;
+                }
+                return .cont;
+            }
+        };
+
+        var state = StreamState{ .limit = first_limit };
+        try store.scanPrefixCallback(prefix, @ptrCast(&state), StreamState.onEntry);
+        return .{
+            .entry_count = state.acc.count,
+            .root = state.acc.finalize(prefix),
         };
     }
 
     const results = try store.scanPrefixFirst(prefix, first_limit orelse 0, allocator);
     defer freeScanResults(allocator, results);
 
-    var leaves: std.ArrayListUnmanaged(Hash) = .empty;
-    defer leaves.deinit(allocator);
-    try leaves.ensureTotalCapacity(allocator, results.len);
-
+    var acc = MerkleAccumulator{};
     for (results) |r| {
-        leaves.appendAssumeCapacity(leafHash(r));
+        acc.push(leafHash(r));
     }
 
     return .{
-        .entry_count = results.len,
-        .root = try merkleRoot(allocator, prefix, leaves.items),
+        .entry_count = acc.count,
+        .root = acc.finalize(prefix),
     };
 }
 
+/// Streaming O(log N)-memory binary Merkle accumulator producing bit-exact
+/// parity with bottom-up odd-node promotion in `merkleRoot`.
+const MerkleAccumulator = struct {
+    slots: [64]Hash = undefined,
+    mask: u64 = 0,
+    count: usize = 0,
+
+    fn push(self: *MerkleAccumulator, leaf: Hash) void {
+        var cur = leaf;
+        var h: u6 = 0;
+        while ((self.mask & (@as(u64, 1) << h)) != 0) {
+            cur = nodeHash(self.slots[h], cur);
+            self.mask &= ~(@as(u64, 1) << h);
+            h += 1;
+        }
+        self.slots[h] = cur;
+        self.mask |= (@as(u64, 1) << h);
+        self.count += 1;
+    }
+
+    fn finalize(self: *const MerkleAccumulator, prefix: []const u8) Hash {
+        if (self.mask == 0) return emptyRoot(prefix);
+        var m = self.mask;
+        const first_bit: u6 = @intCast(@ctz(m));
+        var acc = self.slots[first_bit];
+        m &= m - 1;
+        while (m != 0) {
+            const bit: u6 = @intCast(@ctz(m));
+            acc = nodeHash(self.slots[bit], acc);
+            m &= m - 1;
+        }
+        return acc;
+    }
+};
+
+fn emptyRoot(prefix: []const u8) Hash {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("wormdb.prefix-root.empty.v1");
+    updateLenBytes(&h, prefix);
+    var out: Hash = undefined;
+    h.final(&out);
+    return out;
+}
+
 fn leafHash(entry: Store.ScanResult) Hash {
+    return leafHashFields(entry.key, entry.value, entry.timestamp, entry.is_worm);
+}
+
+fn leafHashFields(key: []const u8, value: []const u8, timestamp: u64, is_worm: bool) Hash {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("wormdb.prefix-root.leaf.v1");
-    updateLenBytes(&h, entry.key);
-    updateLenBytes(&h, entry.value);
-    h.update(&[_]u8{if (entry.is_worm) 1 else 0});
+    updateLenBytes(&h, key);
+    updateLenBytes(&h, value);
+    h.update(&[_]u8{if (is_worm) 1 else 0});
     var ts_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &ts_buf, entry.timestamp, .big);
+    std.mem.writeInt(u64, &ts_buf, timestamp, .big);
     h.update(&ts_buf);
     var out: Hash = undefined;
     h.final(&out);
@@ -80,14 +158,7 @@ fn leafHash(entry: Store.ScanResult) Hash {
 }
 
 fn merkleRoot(allocator: std.mem.Allocator, prefix: []const u8, leaves: []const Hash) !Hash {
-    if (leaves.len == 0) {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update("wormdb.prefix-root.empty.v1");
-        updateLenBytes(&h, prefix);
-        var out: Hash = undefined;
-        h.final(&out);
-        return out;
-    }
+    if (leaves.len == 0) return emptyRoot(prefix);
 
     var level = try allocator.dupe(Hash, leaves);
     defer allocator.free(level);
@@ -168,4 +239,50 @@ test "prefix root changes with timestamp or worm flag" {
     const root_a = try compute(testing.allocator, &a, "p:", 0);
     const root_b = try compute(testing.allocator, &b, "p:", 0);
     try testing.expect(!std.mem.eql(u8, root_a.root[0..], root_b.root[0..]));
+}
+
+test "streaming MerkleAccumulator matches reference merkleRoot for all sizes 0..257" {
+    const testing = std.testing;
+    var leaves: [257]Hash = undefined;
+    for (0..leaves.len) |i| {
+        var kb: [32]u8 = undefined;
+        const k = std.fmt.bufPrint(&kb, "p:{d:0>4}", .{i}) catch unreachable;
+        leaves[i] = leafHashFields(k, "val", @intCast(i + 1), (i & 1) == 0);
+    }
+
+    for (0..leaves.len + 1) |n| {
+        const expected = try merkleRoot(testing.allocator, "p:", leaves[0..n]);
+        var acc = MerkleAccumulator{};
+        for (leaves[0..n]) |lf| acc.push(lf);
+        const actual = acc.finalize("p:");
+        try testing.expectEqual(n, acc.count);
+        try testing.expectEqualSlices(u8, &expected, &actual);
+    }
+}
+
+test "streaming compute honors first_limit and matches reference merkleRoot" {
+    const testing = std.testing;
+    var st = try Store.init(testing.allocator, Config{ .persistence = .none });
+    defer st.deinit();
+
+    var kb: [32]u8 = undefined;
+    for (0..137) |i| {
+        const k = std.fmt.bufPrint(&kb, "ns:{d:0>5}", .{136 - i}) catch unreachable;
+        try st.setWithTimestamp(k, "payload", (i & 1) == 0, @intCast(1000 + i));
+    }
+
+    for ([_]usize{ 0, 1, 2, 3, 7, 64, 65, 137, 200 }) |lim| {
+        const summary = try computeFirstN(testing.allocator, &st, "ns:", lim);
+        const expected_count = @min(lim, 137);
+        try testing.expectEqual(expected_count, summary.entry_count);
+
+        const scanned = try st.scanPrefixFirst("ns:", if (lim == 0) 0 else lim, testing.allocator);
+        defer freeScanResults(testing.allocator, scanned);
+        const slice = if (lim == 0) scanned[0..0] else scanned;
+        var leaves = try testing.allocator.alloc(Hash, slice.len);
+        defer testing.allocator.free(leaves);
+        for (slice, 0..) |r, idx| leaves[idx] = leafHash(r);
+        const ref_root = try merkleRoot(testing.allocator, "ns:", leaves);
+        try testing.expectEqualSlices(u8, &ref_root, &summary.root);
+    }
 }

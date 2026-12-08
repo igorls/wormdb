@@ -1321,6 +1321,17 @@ pub const Store = struct {
         return self.scanPrefixCutWithCursor(prefix, limit, alloc, cut, null);
     }
 
+    pub fn scanPrefixKeysAfter(
+        self: *Store,
+        prefix: []const u8,
+        after: ?[]const u8,
+        limit: usize,
+        alloc: std.mem.Allocator,
+        cut: ScanCut,
+    ) ![]ScanResult {
+        return self.scanPrefixCutWithCursorImpl(false, prefix, limit, alloc, cut, after);
+    }
+
     fn scanPrefixCutWithCursor(
         self: *Store,
         prefix: []const u8,
@@ -1329,27 +1340,36 @@ pub const Store = struct {
         cut: ScanCut,
         after: ?[]const u8,
     ) ![]ScanResult {
-        // Fast path (no frozen SST overlay and non-empty prefix): acquire ONE bucket's
-        // shared lock and read `slot.value` (`*Entry`) directly under non-blocking
-        // `shard.mutex.tryLock()`. Eliminates key staging copies AND all hash-table
-        // probes while remaining 100% deadlock-free (any `tryLock()` miss immediately
-        // drops `bucket.lock` and falls through to the lock-decoupled path below).
+        return self.scanPrefixCutWithCursorImpl(true, prefix, limit, alloc, cut, after);
+    }
+
+    fn scanPrefixCutWithCursorImpl(
+        self: *Store,
+        comptime include_values: bool,
+        prefix: []const u8,
+        limit: usize,
+        alloc: std.mem.Allocator,
+        cut: ScanCut,
+        after: ?[]const u8,
+    ) ![]ScanResult {
+        // Fast path (no frozen SST overlay and non-empty prefix): acquire the
+        // bucket group's shared directory lock and walk ONLY the range partitions
+        // overlapping `prefix`, reading `slot.value` (`*Entry`) directly under
+        // non-blocking `shard.mutex.tryLock()`. Eliminates key staging copies AND
+        // all hash-table probes while remaining 100% deadlock-free (any `tryLock()`
+        // miss immediately drops both locks and falls through to the lock-decoupled path).
         if (self.sst_count == 0 and prefix.len > 0) fast_path: {
             var out: std.ArrayListUnmanaged(ScanResult) = .empty;
             var keep_out = false;
             defer if (!keep_out) {
                 for (out.items) |r| {
                     alloc.free(r.key);
-                    alloc.free(r.value);
+                    if (r.value.len > 0) alloc.free(r.value);
                 }
                 out.deinit(alloc);
             };
 
-            const b = &self.ordered.buckets[prefix[0]];
-            b.lock.lockShared();
-            var b_locked = true;
-            defer if (b_locked) b.lock.unlockShared();
-
+            const g = &self.ordered.buckets[prefix[0]];
             const pre_cap = if (limit > 0) @min(limit, 1024) else 0;
             if (pre_cap > 0) {
                 try out.ensureTotalCapacity(alloc, pre_cap);
@@ -1361,155 +1381,213 @@ pub const Store = struct {
                 (~@as(u64, 0)) << @intCast((8 - prefix.len) * 8);
             const p8_target: u64 = btree_mod.loadPrefix8(prefix) & p8_mask;
 
-            if (limit > 0 and cut == .last) {
-                if (b.seekLast(prefix, after)) |start| {
-                    var leaf: ?*OrderedIndex.LeafNode = start.leaf;
-                    var idx = start.idx;
-                    while (leaf) |lf| {
-                        while (true) {
-                            const slot = &lf.slots[idx];
-                            const k = slot.key.slice();
-                            if (use_p8_fast) {
-                                if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
-                                    leaf = null;
-                                    break;
-                                }
-                            } else if (!std.mem.startsWith(u8, k, prefix)) {
-                                leaf = null;
-                                break;
+            dir_retry: while (true) {
+                const snap = g.snapshotDir();
+                const pr = snap.prefixPartRange(prefix, after);
+                if (pr.empty) break :dir_retry;
+
+                if (limit > 0 and cut == .last) {
+                    var pi: usize = pr.hi + 1;
+                    desc_parts: while (pi > pr.lo) {
+                        pi -= 1;
+                        const p = snap.partAt(g, pi);
+                        p.lock.lockShared();
+                        var p_locked = true;
+                        defer if (p_locked) p.lock.unlockShared();
+                        if (p.split_epoch > snap.epoch) {
+                            p.lock.unlockShared();
+                            p_locked = false;
+                            for (out.items) |r| {
+                                alloc.free(r.key);
+                                if (r.value.len > 0) alloc.free(r.value);
                             }
-                            if (after) |cursor| {
-                                if (std.mem.order(u8, k, cursor) != .gt) {
-                                    leaf = null;
-                                    break;
-                                }
-                            }
-                            if (idx >= 2) {
-                                const pf = &lf.slots[idx - 2];
-                                @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
-                                @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
-                            }
-                            const shard = &self.shards[slot.shard_idx];
-                            if (!shard.mutex.tryLock()) {
-                                b.lock.unlockShared();
-                                b_locked = false;
-                                break :fast_path;
-                            }
-                            const e = slot.value;
-                            const val_copy = alloc.dupe(u8, e.value) catch |err| {
-                                shard.mutex.unlock();
-                                return err;
-                            };
-                            const ts = e.timestamp;
-                            const worm = e.flags.is_worm;
-                            shard.mutex.unlock();
-                            const key_copy = alloc.dupe(u8, k) catch |err| {
-                                alloc.free(val_copy);
-                                return err;
-                            };
-                            const row = ScanResult{
-                                .key = key_copy,
-                                .value = val_copy,
-                                .timestamp = ts,
-                                .is_worm = worm,
-                            };
-                            if (out.items.len < out.capacity) {
-                                out.appendAssumeCapacity(row);
-                            } else {
-                                out.append(alloc, row) catch |err| {
-                                    alloc.free(key_copy);
-                                    alloc.free(val_copy);
-                                    return err;
-                                };
-                            }
-                            if (out.items.len >= limit) {
-                                leaf = null;
-                                break;
-                            }
-                            if (idx == 0) break;
-                            idx -= 1;
+                            out.clearRetainingCapacity();
+                            continue :dir_retry;
                         }
-                        if (leaf) |cur_lf| {
-                            leaf = cur_lf.prev;
-                            if (leaf) |prev_lf| {
-                                if (prev_lf.hdr.count == 0) break;
-                                idx = prev_lf.hdr.count - 1;
+
+                        if (p.seekLast(prefix, after)) |start| {
+                            var leaf: ?*OrderedIndex.LeafNode = start.leaf;
+                            var idx = start.idx;
+                            var stop_parts = false;
+                            while (leaf) |lf| {
+                                while (true) {
+                                    const slot = &lf.slots[idx];
+                                    const k = slot.key.slice();
+                                    if (use_p8_fast) {
+                                        if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
+                                            leaf = null;
+                                            stop_parts = true;
+                                            break;
+                                        }
+                                    } else if (!std.mem.startsWith(u8, k, prefix)) {
+                                        leaf = null;
+                                        stop_parts = true;
+                                        break;
+                                    }
+                                    if (after) |cursor| {
+                                        if (std.mem.order(u8, k, cursor) != .gt) {
+                                            leaf = null;
+                                            stop_parts = true;
+                                            break;
+                                        }
+                                    }
+                                    if (idx >= 2) {
+                                        const pf = &lf.slots[idx - 2];
+                                        @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
+                                        @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
+                                    }
+                                    const shard = &self.shards[slot.shard_idx];
+                                    if (!shard.mutex.tryLock()) {
+                                        p.lock.unlockShared();
+                                        p_locked = false;
+                                        break :fast_path;
+                                    }
+                                    const e = slot.value;
+                                    const val_copy: []u8 = if (comptime include_values)
+                                        alloc.dupe(u8, e.value) catch |err| {
+                                            shard.mutex.unlock();
+                                            return err;
+                                        }
+                                    else
+                                        &.{};
+                                    const ts = e.timestamp;
+                                    const worm = e.flags.is_worm;
+                                    shard.mutex.unlock();
+                                    const key_copy = alloc.dupe(u8, k) catch |err| {
+                                        if (comptime include_values) alloc.free(val_copy);
+                                        return err;
+                                    };
+                                    const row = ScanResult{
+                                        .key = key_copy,
+                                        .value = val_copy,
+                                        .timestamp = ts,
+                                        .is_worm = worm,
+                                    };
+                                    if (out.items.len < out.capacity) {
+                                        out.appendAssumeCapacity(row);
+                                    } else {
+                                        out.append(alloc, row) catch |err| {
+                                            alloc.free(key_copy);
+                                            if (comptime include_values) alloc.free(val_copy);
+                                            return err;
+                                        };
+                                    }
+                                    if (out.items.len >= limit) {
+                                        leaf = null;
+                                        stop_parts = true;
+                                        break;
+                                    }
+                                    if (idx == 0) break;
+                                    idx -= 1;
+                                }
+                                if (leaf) |cur_lf| {
+                                    leaf = cur_lf.prev;
+                                    if (leaf) |prev_lf| {
+                                        if (prev_lf.hdr.count == 0) break;
+                                        idx = prev_lf.hdr.count - 1;
+                                    }
+                                }
                             }
+                            if (stop_parts) break :desc_parts;
                         }
                     }
                     std.mem.reverse(ScanResult, out.items);
-                }
-            } else {
-                if (b.seekFirst(prefix, after)) |start| {
-                    var leaf: ?*OrderedIndex.LeafNode = start.leaf;
-                    var idx = start.idx;
-                    while (leaf) |lf| {
-                        const cnt: usize = lf.hdr.count;
-                        while (idx < cnt) : (idx += 1) {
-                            const slot = &lf.slots[idx];
-                            const k = slot.key.slice();
-                            if (use_p8_fast) {
-                                if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
-                                    leaf = null;
-                                    break;
-                                }
-                            } else if (!std.mem.startsWith(u8, k, prefix)) {
-                                leaf = null;
-                                break;
+                } else {
+                    asc_parts: for (pr.lo .. pr.hi + 1) |pi| {
+                        const p = snap.partAt(g, pi);
+                        p.lock.lockShared();
+                        var p_locked = true;
+                        defer if (p_locked) p.lock.unlockShared();
+                        if (p.split_epoch > snap.epoch) {
+                            p.lock.unlockShared();
+                            p_locked = false;
+                            for (out.items) |r| {
+                                alloc.free(r.key);
+                                if (r.value.len > 0) alloc.free(r.value);
                             }
-                            if (idx + 2 < cnt) {
-                                const pf = &lf.slots[idx + 2];
-                                @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
-                                @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
-                            }
-                            const shard = &self.shards[slot.shard_idx];
-                            if (!shard.mutex.tryLock()) {
-                                b.lock.unlockShared();
-                                b_locked = false;
-                                break :fast_path;
-                            }
-                            const e = slot.value;
-                            const val_copy = alloc.dupe(u8, e.value) catch |err| {
-                                shard.mutex.unlock();
-                                return err;
-                            };
-                            const ts = e.timestamp;
-                            const worm = e.flags.is_worm;
-                            shard.mutex.unlock();
-                            const key_copy = alloc.dupe(u8, k) catch |err| {
-                                alloc.free(val_copy);
-                                return err;
-                            };
-                            const row = ScanResult{
-                                .key = key_copy,
-                                .value = val_copy,
-                                .timestamp = ts,
-                                .is_worm = worm,
-                            };
-                            if (out.items.len < out.capacity) {
-                                out.appendAssumeCapacity(row);
-                            } else {
-                                out.append(alloc, row) catch |err| {
-                                    alloc.free(key_copy);
-                                    alloc.free(val_copy);
-                                    return err;
-                                };
-                            }
-                            if (limit > 0 and out.items.len >= limit) {
-                                leaf = null;
-                                break;
-                            }
+                            out.clearRetainingCapacity();
+                            continue :dir_retry;
                         }
-                        if (leaf) |cur_lf| {
-                            leaf = cur_lf.next;
-                            idx = 0;
+
+                        if (p.seekFirst(prefix, after)) |start| {
+                            var leaf: ?*OrderedIndex.LeafNode = start.leaf;
+                            var idx = start.idx;
+                            var stop_parts = false;
+                            while (leaf) |lf| {
+                                const cnt: usize = lf.hdr.count;
+                                while (idx < cnt) : (idx += 1) {
+                                    const slot = &lf.slots[idx];
+                                    const k = slot.key.slice();
+                                    if (use_p8_fast) {
+                                        if ((lf.prefix8[idx] & p8_mask) != p8_target or k.len < prefix.len) {
+                                            leaf = null;
+                                            stop_parts = true;
+                                            break;
+                                        }
+                                    } else if (!std.mem.startsWith(u8, k, prefix)) {
+                                        leaf = null;
+                                        stop_parts = true;
+                                        break;
+                                    }
+                                    if (idx + 2 < cnt) {
+                                        const pf = &lf.slots[idx + 2];
+                                        @prefetch(pf.value, .{ .rw = .read, .locality = 1, .cache = .data });
+                                        @prefetch(&self.shards[pf.shard_idx], .{ .rw = .write, .locality = 1, .cache = .data });
+                                    }
+                                    const shard = &self.shards[slot.shard_idx];
+                                    if (!shard.mutex.tryLock()) {
+                                        p.lock.unlockShared();
+                                        p_locked = false;
+                                        break :fast_path;
+                                    }
+                                    const e = slot.value;
+                                    const val_copy: []u8 = if (comptime include_values)
+                                        alloc.dupe(u8, e.value) catch |err| {
+                                            shard.mutex.unlock();
+                                            return err;
+                                        }
+                                    else
+                                        &.{};
+                                    const ts = e.timestamp;
+                                    const worm = e.flags.is_worm;
+                                    shard.mutex.unlock();
+                                    const key_copy = alloc.dupe(u8, k) catch |err| {
+                                        if (comptime include_values) alloc.free(val_copy);
+                                        return err;
+                                    };
+                                    const row = ScanResult{
+                                        .key = key_copy,
+                                        .value = val_copy,
+                                        .timestamp = ts,
+                                        .is_worm = worm,
+                                    };
+                                    if (out.items.len < out.capacity) {
+                                        out.appendAssumeCapacity(row);
+                                    } else {
+                                        out.append(alloc, row) catch |err| {
+                                            alloc.free(key_copy);
+                                            if (comptime include_values) alloc.free(val_copy);
+                                            return err;
+                                        };
+                                    }
+                                    if (limit > 0 and out.items.len >= limit) {
+                                        leaf = null;
+                                        stop_parts = true;
+                                        break;
+                                    }
+                                }
+                                if (leaf) |cur_lf| {
+                                    leaf = cur_lf.next;
+                                    idx = 0;
+                                }
+                            }
+                            if (stop_parts) break :asc_parts;
                         }
                     }
                 }
+                break :dir_retry;
             }
 
-            b.lock.unlockShared();
-            b_locked = false;
             const slice = try out.toOwnedSlice(alloc);
             keep_out = true;
             return slice;
@@ -1550,11 +1628,14 @@ pub const Store = struct {
                         shard.mutex.unlock();
                         return err;
                     };
-                    const val_copy = alloc.dupe(u8, e.value) catch |err| {
-                        shard.mutex.unlock();
-                        alloc.free(key_copy);
-                        return err;
-                    };
+                    const val_copy: []u8 = if (comptime include_values)
+                        alloc.dupe(u8, e.value) catch |err| {
+                            shard.mutex.unlock();
+                            alloc.free(key_copy);
+                            return err;
+                        }
+                    else
+                        &.{};
                     const ts = e.timestamp;
                     const worm = e.flags.is_worm;
                     shard.mutex.unlock();
@@ -1748,53 +1829,79 @@ pub const Store = struct {
         var cursor: ?[]const u8 = null;
         var fast_done = false;
 
-        // Fast path for non-empty prefixes: walk leaf chain directly under one
-        // shared bucket lock using non-blocking `shard.mutex.tryLock()` — zero
-        // staging copies, zero hash lookups, zero allocations. If any shard is
-        // contended, record the last yielded key as a cursor, release `bucket.lock`
-        // immediately (zero deadlock), and resume via the lock-decoupled chunk loop.
+        // Fast path for non-empty prefixes: walk matching range partitions directly
+        // under shared directory + partition locks using non-blocking
+        // `shard.mutex.tryLock()` — zero staging copies, zero hash lookups, zero
+        // allocations. If any shard is contended, copy the last yielded key into the
+        // cursor buffer, release locks immediately (zero deadlock), and resume via
+        // the lock-decoupled chunk loop.
         if (prefix.len > 0) fast_cb: {
-            const b = &self.ordered.buckets[prefix[0]];
-            b.lock.lockShared();
-            var b_locked = true;
-            defer if (b_locked) b.lock.unlockShared();
-
-            var prev_yielded: ?[]const u8 = null;
-            if (b.seekFirst(prefix, null)) |start| {
-                var leaf: ?*OrderedIndex.LeafNode = start.leaf;
-                var idx = start.idx;
-                while (leaf) |lf| {
-                    while (idx < lf.hdr.count) : (idx += 1) {
-                        const slot = &lf.slots[idx];
-                        const k = slot.key.slice();
-                        if (!std.mem.startsWith(u8, k, prefix)) {
-                            fast_done = true;
-                            break :fast_cb;
-                        }
-                        const shard = &self.shards[slot.shard_idx];
-                        if (!shard.mutex.tryLock()) {
-                            if (prev_yielded) |pk| {
-                                if (pk.len <= cursor_stack.len) {
-                                    @memcpy(cursor_stack[0..pk.len], pk);
-                                    cursor = cursor_stack[0..pk.len];
-                                } else {
-                                    cursor_heap.clearRetainingCapacity();
-                                    try cursor_heap.appendSlice(self.allocator, pk);
-                                    cursor = cursor_heap.items;
-                                }
-                            }
-                            b.lock.unlockShared();
-                            b_locked = false;
-                            break :fast_cb;
-                        }
-                        const e = slot.value;
-                        const action = callback(context, e.key, e.value, e.timestamp, e.flags.is_worm);
-                        shard.mutex.unlock();
-                        if (action == .stop) return;
-                        prev_yielded = k;
+            const g = &self.ordered.buckets[prefix[0]];
+            const snap = g.snapshotDir();
+            const pr = snap.prefixPartRange(prefix, null);
+            if (!pr.empty) {
+                for (pr.lo .. pr.hi + 1) |pi| {
+                    const p = snap.partAt(g, pi);
+                    p.lock.lockShared();
+                    var p_locked = true;
+                    defer if (p_locked) p.lock.unlockShared();
+                    if (p.split_epoch > snap.epoch) {
+                        p.lock.unlockShared();
+                        p_locked = false;
+                        break :fast_cb;
                     }
-                    leaf = lf.next;
-                    idx = 0;
+
+                    var prev_yielded: ?[]const u8 = null;
+                    if (p.seekFirst(prefix, null)) |start| {
+                        var leaf: ?*OrderedIndex.LeafNode = start.leaf;
+                        var idx = start.idx;
+                        while (leaf) |lf| {
+                            while (idx < lf.hdr.count) : (idx += 1) {
+                                const slot = &lf.slots[idx];
+                                const k = slot.key.slice();
+                                if (!std.mem.startsWith(u8, k, prefix)) {
+                                    fast_done = true;
+                                    break :fast_cb;
+                                }
+                                const shard = &self.shards[slot.shard_idx];
+                                if (!shard.mutex.tryLock()) {
+                                    if (prev_yielded) |pk| {
+                                        if (pk.len <= cursor_stack.len) {
+                                            @memcpy(cursor_stack[0..pk.len], pk);
+                                            cursor = cursor_stack[0..pk.len];
+                                        } else {
+                                            cursor_heap.clearRetainingCapacity();
+                                            try cursor_heap.appendSlice(self.allocator, pk);
+                                            cursor = cursor_heap.items;
+                                        }
+                                    }
+                                    p.lock.unlockShared();
+                                    p_locked = false;
+                                    break :fast_cb;
+                                }
+                                const e = slot.value;
+                                const action = callback(context, e.key, e.value, e.timestamp, e.flags.is_worm);
+                                shard.mutex.unlock();
+                                if (action == .stop) return;
+                                prev_yielded = k;
+                            }
+                            leaf = lf.next;
+                            idx = 0;
+                        }
+                    }
+                    // Snapshot the last yielded key of this partition BEFORE releasing `p.lock`,
+                    // so a contention or split fallback on the next partition seamlessly resumes
+                    // without ever dereferencing an unlocked partition.
+                    if (prev_yielded) |pk| {
+                        if (pk.len <= cursor_stack.len) {
+                            @memcpy(cursor_stack[0..pk.len], pk);
+                            cursor = cursor_stack[0..pk.len];
+                        } else {
+                            cursor_heap.clearRetainingCapacity();
+                            try cursor_heap.appendSlice(self.allocator, pk);
+                            cursor = cursor_heap.items;
+                        }
+                    }
                 }
             }
             fast_done = true;

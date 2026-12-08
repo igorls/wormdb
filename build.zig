@@ -393,6 +393,7 @@ pub fn build(b: *std.Build) void {
         .{ "vector_ab_bench", "bench/vector_ab_bench.zig", true },
         .{ "vsearch_and_wal_mt_bench", "bench/vsearch_and_wal_mt_bench.zig", true },
         .{ "wire_load_bench", "bench/wire_load_bench.zig", true },
+        .{ "prefixed_stream_bench", "bench/prefixed_stream_bench.zig", true },
     }) |entry| {
         const bench_mod = b.createModule(.{
             .root_source_file = b.path(entry[1]),

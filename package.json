@@ -5,7 +5,8 @@
   "scripts": {
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:preview": "vitepress preview docs",
+    "build:site": "vitepress build docs && rm -rf dist && mkdir -p dist/docs && cp -r docs/.vitepress/dist/* dist/docs/ && cp landing/index.html dist/ && cp landing/logo.svg dist/"
   },
   "devDependencies": {
     "@types/bun": "latest",

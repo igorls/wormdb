@@ -1,12 +1,12 @@
 import { defineConfig } from 'vitepress'
 
 export default defineConfig({
-  base: '/wormdb/',
+  base: '/docs/',
   title: "WormDB",
   description: "Distributed key-value store in Zig with WORM semantics, procedure execution, and mesh clustering.",
   ignoreDeadLinks: true,
   head: [
-    ['link', { rel: 'icon', href: '/wormdb/logo.svg' }]
+    ['link', { rel: 'icon', href: '/docs/logo.svg' }]
   ],
   themeConfig: {
     logo: '/logo.svg',

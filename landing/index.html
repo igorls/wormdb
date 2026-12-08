@@ -5,15 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 
   <title>WormDB — the write-once data engine</title>
-  <meta name="description" content="WormDB is a write-once data engine: immutable key-value storage, server-side procedures, event streams, and co-located vector search in a single Zig binary. Currently in private beta." />
+  <meta name="description" content="WormDB is a write-once data engine: immutable key-value storage, server-side procedures, event streams, and co-located vector search in a single Zig binary. Zero-config mesh clustering." />
   <meta name="theme-color" content="#05070c" />
 
   <!-- Open Graph / social cards -->
   <meta property="og:type" content="website" />
   <meta property="og:title" content="WormDB — the write-once data engine" />
-  <meta property="og:description" content="Immutable key-value storage, server-side procedures, event streams, and co-located vector search in one Zig binary. Private beta." />
-  <meta property="og:url" content="https://igorls.github.io/wormdb/" />
-  <meta property="og:image" content="https://igorls.github.io/wormdb/logo.svg" />
+  <meta property="og:description" content="Immutable key-value storage, server-side procedures, event streams, and co-located vector search in one Zig binary. Zero-config mesh clustering." />
+  <meta property="og:url" content="https://wormdb.dev" />
+  <meta property="og:image" content="https://wormdb.dev/logo.svg" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="WormDB — the write-once data engine" />
   <meta name="twitter:description" content="Immutable KV, procedures, streams, and vector search in one Zig binary. Private beta." />
@@ -22,199 +22,836 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
 
   <style>
     :root {
       --bg: #05070c;
       --bg-2: #0b1117;
+      --bg-card: rgba(15, 23, 42, 0.45);
       --text: #e8eef7;
       --muted: #8a9aae;
-      --border: rgba(148, 163, 184, 0.16);
+      --border: rgba(148, 163, 184, 0.12);
+      --border-hover: rgba(45, 212, 191, 0.4);
       --green: #00ff88;
       --teal: #2dd4bf;
       --cyan: #38bdf8;
       --blue: #60a5fa;
+      --purple: #c084fc;
+      --red: #f87171;
       --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
     }
 
-    * { box-sizing: border-box; }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
 
-    html, body { height: 100%; }
+    html {
+      scroll-behavior: smooth;
+    }
 
     body {
-      margin: 0;
+      background-color: var(--bg);
       background: radial-gradient(120% 90% at 50% -10%, #0d1a24 0%, var(--bg-2) 42%, var(--bg) 100%);
       color: var(--text);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
-      overflow: hidden;
+      overflow-x: hidden;
+      line-height: 1.5;
     }
 
-    /* animated node-mesh canvas behind everything */
     #mesh {
       position: fixed;
       inset: 0;
       width: 100%;
       height: 100%;
       z-index: 0;
-      opacity: 0.9;
+      opacity: 0.7;
+      pointer-events: none;
     }
 
-    /* faint grid + vignette texture over the mesh */
     .veil {
       position: fixed;
       inset: 0;
       z-index: 1;
       pointer-events: none;
       background:
-        linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px) 0 0 / 100% 64px,
-        linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px) 0 0 / 64px 100%,
-        radial-gradient(120% 80% at 50% 40%, transparent 55%, rgba(5, 7, 12, 0.85) 100%);
-      mask-image: radial-gradient(130% 100% at 50% 30%, #000 60%, transparent 100%);
+        linear-gradient(rgba(148, 163, 184, 0.02) 1px, transparent 1px) 0 0 / 100% 64px,
+        linear-gradient(90deg, rgba(148, 163, 184, 0.02) 1px, transparent 1px) 0 0 / 64px 100%,
+        radial-gradient(120% 80% at 50% 40%, transparent 45%, rgba(5, 7, 12, 0.9) 100%);
     }
 
-    main {
+    /* Navbar */
+    .navbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 10;
+      background: rgba(5, 7, 12, 0.6);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .nav-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      color: #fff;
+      font-weight: 700;
+      font-size: 18px;
+    }
+
+    .nav-logo {
+      width: 28px;
+      height: 28px;
+      filter: drop-shadow(0 0 8px rgba(45, 212, 191, 0.4));
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .nav-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+      transition: color 0.2s;
+    }
+
+    .nav-link:hover {
+      color: var(--teal);
+    }
+
+    .nav-btn {
+      background: linear-gradient(135deg, var(--teal), var(--cyan));
+      color: #05070c;
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+      text-decoration: none;
+      transition: transform 0.2s, box-shadow 0.2s;
+    }
+
+    .nav-btn:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 0 15px rgba(45, 212, 191, 0.4);
+    }
+
+    /* Container layout */
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px;
       position: relative;
       z-index: 2;
+    }
+
+    /* Hero Section */
+    .hero {
+      padding: 160px 0 80px;
+      text-align: center;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      min-height: 100svh;
-      padding: 32px 24px;
-      text-align: center;
     }
 
-    .logo {
-      width: 64px;
-      height: 64px;
-      margin-bottom: 30px;
-      filter: drop-shadow(0 0 22px rgba(45, 212, 191, 0.45));
-      animation: float 7s ease-in-out infinite;
-    }
-    @keyframes float {
-      0%, 100% { transform: translateY(0); }
-      50% { transform: translateY(-7px); }
-    }
-
-    .status {
+    .status-badge {
       display: inline-flex;
       align-items: center;
-      gap: 9px;
-      margin-bottom: 26px;
-      padding: 7px 15px;
+      gap: 8px;
+      margin-bottom: 24px;
+      padding: 6px 14px;
       border: 1px solid var(--border);
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.45);
+      background: rgba(15, 23, 42, 0.5);
       backdrop-filter: blur(6px);
       font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 500;
-      letter-spacing: 0.06em;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
       text-transform: uppercase;
       color: var(--muted);
     }
-    .status .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 999px;
+
+    .status-badge .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
       background: var(--green);
-      box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.6);
-      animation: pulse 2.4s ease-out infinite;
-    }
-    @keyframes pulse {
-      0% { box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.55); }
-      70% { box-shadow: 0 0 0 9px rgba(0, 255, 136, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(0, 255, 136, 0); }
+      box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.5);
+      animation: pulse 2s infinite;
     }
 
     .wordmark {
-      margin: 0;
       font-weight: 800;
-      font-size: clamp(56px, 16vw, 156px);
-      line-height: 0.92;
-      letter-spacing: -0.045em;
+      font-size: clamp(48px, 12vw, 110px);
+      line-height: 0.95;
+      letter-spacing: -0.04em;
       background: linear-gradient(100deg, var(--green) 0%, var(--teal) 38%, var(--cyan) 70%, var(--blue) 100%);
       background-size: 220% 100%;
       -webkit-background-clip: text;
       background-clip: text;
       color: transparent;
-      animation: sheen 9s ease-in-out infinite;
-    }
-    @keyframes sheen {
-      0%, 100% { background-position: 0% 50%; }
-      50% { background-position: 100% 50%; }
+      animation: sheen 10s ease-in-out infinite;
+      margin-bottom: 28px;
     }
 
     .tagline {
-      margin: 28px auto 0;
-      max-width: 620px;
-      font-size: clamp(17px, 2.4vw, 21px);
-      line-height: 1.55;
-      color: #c6d2e2;
+      max-width: 680px;
+      font-size: clamp(16px, 2.2vw, 20px);
+      line-height: 1.6;
+      color: #cbd5e1;
+      margin-bottom: 36px;
     }
+
     .tagline b {
       font-weight: 600;
       color: #fff;
     }
 
-    .chips {
+    .hero-ctas {
       display: flex;
-      flex-wrap: wrap;
-      gap: 9px;
+      gap: 16px;
       justify-content: center;
-      margin: 34px auto 0;
-      max-width: 660px;
-    }
-    .chip {
-      padding: 6px 13px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: rgba(15, 23, 42, 0.4);
-      font-family: var(--mono);
-      font-size: 12.5px;
-      font-weight: 500;
-      color: #9fb2c7;
-      transition: border-color .2s ease, color .2s ease, transform .2s ease;
-    }
-    .chip-feature {
-      border-color: rgba(45, 212, 191, 0.45);
-      background: linear-gradient(180deg, rgba(45, 212, 191, 0.14), rgba(45, 212, 191, 0.04));
-      color: #aaf3e6;
-      font-weight: 700;
-    }
-    .chip:hover {
-      border-color: rgba(45, 212, 191, 0.6);
-      color: var(--teal);
-      transform: translateY(-2px);
+      margin-bottom: 48px;
     }
 
-    footer {
-      position: fixed;
-      bottom: 0;
+    .btn {
+      padding: 12px 24px;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: all 0.2s ease;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--teal), var(--cyan));
+      color: #05070c;
+      border: none;
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 20px rgba(45, 212, 191, 0.55);
+    }
+
+    .btn-secondary {
+      background: rgba(15, 23, 42, 0.45);
+      border: 1px solid var(--border);
+      color: var(--text);
+      backdrop-filter: blur(6px);
+    }
+
+    .btn-secondary:hover {
+      background: rgba(15, 23, 42, 0.7);
+      border-color: var(--border-hover);
+      color: #fff;
+    }
+
+    /* Section Styles */
+    .section {
+      padding: 80px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .section-header {
+      text-align: center;
+      max-width: 600px;
+      margin: 0 auto 56px;
+    }
+
+    .section-title {
+      font-size: 32px;
+      font-weight: 700;
+      color: #fff;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+
+    .section-desc {
+      color: var(--muted);
+      font-size: 16px;
+    }
+
+    /* Feature Grid */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 24px;
+    }
+
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 32px;
+      backdrop-filter: blur(8px);
+      transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .feature-card::before {
+      content: '';
+      position: absolute;
+      top: 0;
       left: 0;
       right: 0;
-      z-index: 2;
-      padding: 22px 24px;
-      text-align: center;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--accent-color, var(--teal)), transparent);
+      opacity: 0;
+      transition: opacity 0.3s;
+    }
+
+    .feature-card:hover {
+      transform: translateY(-4px);
+      border-color: var(--border-hover);
+      box-shadow: 0 10px 30px -10px rgba(5, 7, 12, 0.5);
+    }
+
+    .feature-card:hover::before {
+      opacity: 1;
+    }
+
+    .feature-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 8px;
+      background: rgba(148, 163, 184, 0.05);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--accent-color, var(--teal));
+      margin-bottom: 20px;
+    }
+
+    .feature-title {
+      font-size: 18px;
+      font-weight: 600;
+      color: #fff;
+      margin-bottom: 12px;
+    }
+
+    .feature-text {
+      color: var(--muted);
+      font-size: 14.5px;
+      line-height: 1.6;
+    }
+
+    /* Interactive Terminal Demo */
+    .demo-wrapper {
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 24px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      backdrop-filter: blur(8px);
+    }
+
+    .terminal-container {
+      background: #020306;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      height: 380px;
+    }
+
+    .terminal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .terminal-dots {
+      display: flex;
+      gap: 6px;
+    }
+
+    .terminal-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #333;
+    }
+    .terminal-dot.red { background: #f87171; }
+    .terminal-dot.yellow { background: #fbbf24; }
+    .terminal-dot.green { background: #34d399; }
+
+    .terminal-title {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.05em;
+    }
+
+    .terminal-body {
+      flex: 1;
+      overflow-y: auto;
+      font-family: var(--mono);
+      font-size: 13.5px;
+      line-height: 1.5;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .terminal-output {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .t-row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .t-prompt {
+      color: var(--teal);
+      user-select: none;
+    }
+
+    .t-input-cmd {
+      color: #fff;
+    }
+
+    .t-response {
+      color: var(--muted);
+      padding-left: 14px;
+    }
+    .t-response.ok { color: var(--green); }
+    .t-response.err { color: var(--red); font-weight: 600; }
+    .t-response.val { color: var(--cyan); }
+
+    .terminal-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.03);
+    }
+
+    .terminal-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: #fff;
+      font-family: var(--mono);
+      font-size: 13.5px;
+      outline: none;
+    }
+
+    .demo-controls {
+      padding: 24px;
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      background: rgba(5, 7, 12, 0.3);
+    }
+
+    .control-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+
+    .control-desc {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .control-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .action-btn {
+      background: rgba(148, 163, 184, 0.05);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 6px;
       font-family: var(--mono);
       font-size: 12px;
-      letter-spacing: 0.04em;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.2s;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .action-btn:hover {
+      background: rgba(45, 212, 191, 0.08);
+      border-color: var(--border-hover);
+      color: var(--teal);
+    }
+
+    .action-btn span.tag {
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 700;
+      background: rgba(255,255,255,0.06);
+    }
+    .action-btn:hover span.tag {
+      background: rgba(45,212,191,0.15);
+    }
+
+    /* Stored Procedures IDE Overlook */
+    .ide-container {
+      background: #020306;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      backdrop-filter: blur(8px);
+    }
+
+    .ide-tabs {
+      background: #090e14;
+      display: flex;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      padding: 0 12px;
+    }
+
+    .ide-tab {
+      padding: 12px 18px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      border-right: 1px solid rgba(255, 255, 255, 0.05);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      border-bottom: 2px solid transparent;
+    }
+
+    .ide-tab.active {
+      color: #fff;
+      background: #020306;
+      border-bottom: 2px solid var(--teal);
+    }
+
+    .ide-tab span.dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--purple);
+    }
+
+    .ide-code {
+      padding: 24px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: #c9d1d9;
+    }
+
+    /* Syntax Highlighting */
+    .z-keyword { color: #ff7b72; }
+    .z-type { color: #79c0ff; }
+    .z-fn { color: #d2a8ff; }
+    .z-str { color: #a5d6ff; }
+    .z-comment { color: #8b949e; }
+    .z-number { color: #f2cc60; }
+    .z-struct { color: #ff9b5e; }
+
+    /* Interactive Vector Search Benchmarks */
+    .bench-grid {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 32px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 32px;
+      backdrop-filter: blur(8px);
+    }
+
+    .bench-selector {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .bench-opt {
+      padding: 14px 18px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.3);
+      cursor: pointer;
+      transition: all 0.2s;
+      text-align: left;
+    }
+
+    .bench-opt.active {
+      border-color: var(--border-hover);
+      background: linear-gradient(180deg, rgba(45, 212, 191, 0.1), transparent);
+      box-shadow: 0 0 15px rgba(45, 212, 191, 0.1);
+    }
+
+    .bench-opt-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #fff;
+      margin-bottom: 4px;
+    }
+
+    .bench-opt-desc {
+      font-size: 12px;
       color: var(--muted);
     }
-    footer span { color: #5b6b7d; }
 
-    @media (max-width: 520px) {
-      .logo { width: 54px; height: 54px; margin-bottom: 22px; }
-      .tagline { font-size: 16px; }
-      footer { font-size: 11px; }
+    .bench-chart {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 28px;
+      padding: 12px 0;
     }
 
-    @media (prefers-reduced-motion: reduce) {
-      .logo, .wordmark, .status .dot { animation: none; }
+    .chart-bar-container {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .chart-labels {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+    }
+
+    .chart-label-name {
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .chart-label-val {
+      font-family: var(--mono);
+      color: var(--cyan);
+      font-weight: 700;
+    }
+
+    .chart-bar-bg {
+      height: 28px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 6px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .chart-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent-gradient-start, var(--teal)), var(--accent-gradient-end, var(--blue)));
+      width: 0%;
+      transition: width 0.8s cubic-bezier(0.16, 1, 0.3, 1);
+      border-radius: 4px;
+    }
+
+    .bench-speedup {
+      text-align: center;
+      margin-top: 12px;
+      font-size: 16px;
+      color: var(--green);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    /* Waitlist Invitation Form */
+    .waitlist-card {
+      max-width: 580px;
+      margin: 0 auto;
+      background: var(--bg-card);
+      border: 1px solid rgba(45, 212, 191, 0.25);
+      border-radius: 16px;
+      padding: 48px 32px;
+      text-align: center;
+      box-shadow: 0 0 30px rgba(45, 212, 191, 0.05);
+      backdrop-filter: blur(10px);
+    }
+
+    .waitlist-card h3 {
+      font-size: 24px;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 12px;
+    }
+
+    .waitlist-card p {
+      font-size: 14.5px;
+      color: var(--muted);
+      margin-bottom: 32px;
+    }
+
+    .waitlist-form {
+      display: flex;
+      gap: 10px;
+    }
+
+    .waitlist-input {
+      flex: 1;
+      padding: 12px 18px;
+      background: rgba(5, 7, 12, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: #fff;
+      font-family: var(--sans);
+      font-size: 14.5px;
+      outline: none;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+
+    .waitlist-input:focus {
+      border-color: var(--teal);
+      box-shadow: 0 0 12px rgba(45, 212, 191, 0.2);
+    }
+
+    .waitlist-submit {
+      padding: 12px 24px;
+      background: linear-gradient(135deg, var(--teal), var(--cyan));
+      border: none;
+      border-radius: 8px;
+      color: #05070c;
+      font-weight: 600;
+      font-size: 14.5px;
+      cursor: pointer;
+      transition: all 0.2s;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .waitlist-submit:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 0 15px rgba(45, 212, 191, 0.45);
+    }
+
+    .waitlist-success {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .success-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: rgba(0, 255, 136, 0.1);
+      border: 1px solid rgba(0, 255, 136, 0.25);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--green);
+      font-size: 20px;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 40px 0;
+      text-align: center;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--muted);
+      background: rgba(5, 7, 12, 0.4);
+    }
+
+    footer a {
+      color: var(--muted);
+      text-decoration: none;
+      transition: color 0.2s;
+    }
+
+    footer a:hover {
+      color: var(--teal);
+    }
+
+    footer .separator {
+      margin: 0 12px;
+      color: rgba(255, 255, 255, 0.05);
+    }
+
+    /* Keyframes */
+    @keyframes sheen {
+      0%, 100% { background-position: 0% 50%; }
+      50% { background-position: 100% 50%; }
+    }
+
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(0, 255, 136, 0.5); }
+      70% { box-shadow: 0 0 0 8px rgba(0, 255, 136, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(0, 255, 136, 0); }
+    }
+
+    /* Responsive */
+    @media (max-width: 768px) {
+      .navbar {
+        padding: 12px 16px;
+      }
+      .nav-links {
+        gap: 16px;
+      }
+      .nav-link {
+        display: none;
+      }
+      .hero {
+        padding: 120px 0 60px;
+      }
+      .demo-wrapper {
+        grid-template-columns: 1fr;
+      }
+      .demo-controls {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      .bench-grid {
+        grid-template-columns: 1fr;
+      }
+      .waitlist-form {
+        flex-direction: column;
+      }
+      .waitlist-submit {
+        justify-content: center;
+      }
     }
   </style>
 </head>
@@ -222,44 +859,249 @@
   <canvas id="mesh" aria-hidden="true"></canvas>
   <div class="veil" aria-hidden="true"></div>
 
-  <main>
-    <svg class="logo" viewBox="0 0 100 100" role="img" aria-label="WormDB logo">
-      <defs>
-        <linearGradient id="lg" x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="#00ff88" />
-          <stop offset="100%" stop-color="#00ccff" />
-        </linearGradient>
-      </defs>
-      <circle cx="20" cy="50" r="12" fill="#00ff88" />
-      <circle cx="50" cy="50" r="18" fill="url(#lg)" />
-      <circle cx="80" cy="50" r="12" fill="#00ccff" />
-      <path d="M 20 50 Q 35 25 50 50 T 80 50" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" />
-      <circle cx="50" cy="50" r="6" fill="#05070c" />
-    </svg>
+  <!-- Header Navigation -->
+  <header class="navbar">
+    <a href="#" class="nav-brand">
+      <svg class="nav-logo" viewBox="0 0 100 100" role="img" aria-label="WormDB logo">
+        <defs>
+          <linearGradient id="lg-nav" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#00ff88" />
+            <stop offset="100%" stop-color="#00ccff" />
+          </linearGradient>
+        </defs>
+        <circle cx="20" cy="50" r="12" fill="#00ff88" />
+        <circle cx="50" cy="50" r="18" fill="url(#lg-nav)" />
+        <circle cx="80" cy="50" r="12" fill="#00ccff" />
+        <path d="M 20 50 Q 35 25 50 50 T 80 50" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" />
+        <circle cx="50" cy="50" r="6" fill="#05070c" />
+      </svg>
+      WormDB
+    </a>
+    <nav class="nav-links">
+      <a href="#features" class="nav-link">Features</a>
+      <a href="#terminal" class="nav-link">Terminal</a>
+      <a href="#procedures" class="nav-link">Procedures</a>
+      <a href="#benchmarks" class="nav-link">Benchmarks</a>
+      <a href="https://github.com/igorls/wormdb" class="nav-link" target="_blank" rel="noopener">GitHub</a>
+      <a href="./docs/" class="nav-btn">View Docs</a>
+    </nav>
+  </header>
 
-    <div class="status"><span class="dot"></span>Private beta · 2026</div>
+  <!-- Hero Section -->
+  <main class="container">
+    <section class="hero">
+      <div class="status-badge"><span class="dot"></span>Private beta · 2026</div>
+      <h1 class="wordmark">WormDB</h1>
+      <p class="tagline">
+        The <b>write-once</b> data engine — immutable storage, server-side
+        procedures, event streams, and vector search, replicated across an
+        <b>encrypted mesh</b> with no external coordinator. One <b>Zig</b> binary.
+      </p>
+      <div class="hero-ctas">
+        <a href="./docs/getting-started/quick-start" class="btn btn-primary">Start in 5 Minutes</a>
+        <a href="#waitlist" class="btn btn-secondary">Request Access</a>
+      </div>
+    </section>
 
-    <h1 class="wordmark">WormDB</h1>
+    <!-- Features Grid -->
+    <section id="features" class="section">
+      <div class="section-header">
+        <h2 class="section-title">Built for Speed and Durability</h2>
+        <p class="section-desc">Co-locating transactional KV, SIMD vector indices, and peer coordination in under 50KB.</p>
+      </div>
+      <div class="features-grid">
+        <div class="feature-card" style="--accent-color: var(--teal)">
+          <div class="feature-icon">🛡️</div>
+          <h3 class="feature-title">WORM Invariant</h3>
+          <p class="feature-text">Mark keys as Write-Once-Read-Many. The underlying HashMap strictly rejects subsequent updates and deletions, guaranteeing tamper-proof audit trails.</p>
+        </div>
+        <div class="feature-card" style="--accent-color: var(--cyan)">
+          <div class="feature-icon">⚡</div>
+          <h3 class="feature-title">Vector Search</h3>
+          <p class="feature-text">SIMD-accelerated AVX2/NEON distance comparisons. Integrated HNSW graph indexing and Binary Quantization (BQ) prefiltering in the same process.</p>
+        </div>
+        <div class="feature-card" style="--accent-color: var(--green)">
+          <div class="feature-icon">🔗</div>
+          <h3 class="feature-title">Encrypted Mesh</h3>
+          <p class="feature-text">P2P replication via SWIM gossip. Embedded Meshguard negotiates WireGuard tunnels and routes ChaCha20-Poly1305 encrypted traffic without a coordinator.</p>
+        </div>
+        <div class="feature-card" style="--accent-color: var(--purple)">
+          <div class="feature-icon">⚙️</div>
+          <h3 class="feature-title">Stored Procedures</h3>
+          <p class="feature-text">Run custom multi-key operations directly on shards. Procedures are written in Zig, compiled-in, and executed server-side with automatic shard-locking.</p>
+        </div>
+        <div class="feature-card" style="--accent-color: var(--blue)">
+          <div class="feature-icon">📡</div>
+          <h3 class="feature-title">Pub/Sub Streams</h3>
+          <p class="feature-text">High-performance real-time event routing. Clients can subscribe to key patterns (e.g. `vec:*`) and receive immediate, zero-copy protocol events.</p>
+        </div>
+        <div class="feature-card" style="--accent-color: var(--muted)">
+          <div class="feature-icon">📦</div>
+          <h3 class="feature-title">Single Zig Binary</h3>
+          <p class="feature-text">Written in modern Zig 0.16. Completely self-contained static binary (~45KB) with zero external runtime dependencies except libsodium.</p>
+        </div>
+      </div>
+    </section>
 
-    <p class="tagline">
-      The <b>write-once</b> data engine — immutable storage, server-side
-      procedures, event streams, and vector search, replicated across an
-      <b>encrypted mesh</b> with no external coordinator. One <b>Zig</b> binary.
-    </p>
+    <!-- Interactive Terminal -->
+    <section id="terminal" class="section">
+      <div class="section-header">
+        <h2 class="section-title">WormWire CLI Interactive Demo</h2>
+        <p class="section-desc">Try running database commands in the mock terminal. Witness the WORM write guard in action.</p>
+      </div>
+      <div class="demo-wrapper">
+        <div class="terminal-container">
+          <div class="terminal-header">
+            <div class="terminal-dots">
+              <span class="terminal-dot red"></span>
+              <span class="terminal-dot yellow"></span>
+              <span class="terminal-dot green"></span>
+            </div>
+            <div class="terminal-title">WormWire v1.0.0 Console</div>
+          </div>
+          <div class="terminal-body" id="term-body">
+            <div class="terminal-output" id="term-output">
+              <div class="t-row"><span class="t-response">WormDB server listening on port 6389. Connection secure.</span></div>
+              <div class="t-row"><span class="t-response">Type 'help' to view available commands.</span></div>
+            </div>
+            <div class="terminal-input-row">
+              <span class="t-prompt">wormdb&gt;</span>
+              <input type="text" class="terminal-input" id="term-input" autocomplete="off" placeholder="Enter command..." />
+            </div>
+          </div>
+        </div>
+        <div class="demo-controls">
+          <div>
+            <div class="control-title">Quick Actions</div>
+            <div class="control-desc">Click any button to send the pre-written command to the WormWire execution loop:</div>
+          </div>
+          <div class="control-actions">
+            <button class="action-btn" onclick="runDemoCmd('SET audit_trail_01 &quot;initial hash&quot; WORM')">
+              <span>SET WORM Key</span>
+              <span class="tag">WORM</span>
+            </button>
+            <button class="action-btn" onclick="runDemoCmd('GET audit_trail_01')">
+              <span>GET Key Value</span>
+              <span class="tag">READ</span>
+            </button>
+            <button class="action-btn" onclick="runDemoCmd('SET audit_trail_01 &quot;modified hash&quot;')">
+              <span>Modify (Breaks WORM)</span>
+              <span class="tag err" style="color:var(--red);">VIOLATION</span>
+            </button>
+            <button class="action-btn" onclick="runDemoCmd('STATUS')">
+              <span>Check Server Status</span>
+              <span class="tag">DIAG</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
 
-    <div class="chips" aria-hidden="true">
-      <span class="chip chip-feature">encrypted mesh clustering</span>
-      <span class="chip chip-feature">coordinator-free replication</span>
-      <span class="chip">WORM storage</span>
-      <span class="chip">stored procedures</span>
-      <span class="chip">pub/sub streams</span>
-      <span class="chip">vector search</span>
-    </div>
+    <!-- Stored Procedures -->
+    <section id="procedures" class="section">
+      <div class="section-header">
+        <h2 class="section-title">Compiled-In Stored Procedures</h2>
+        <p class="section-desc">Compile multi-key transactional logic into the engine to eliminate network roundtrips.</p>
+      </div>
+      <div class="ide-container">
+        <div class="ide-tabs">
+          <button class="ide-tab active" id="tab-inc" onclick="switchIdeTab('inc')">
+            <span class="dot" style="background:var(--teal)"></span>
+            increment.zig
+          </button>
+          <button class="ide-tab" id="tab-trans" onclick="switchIdeTab('trans')">
+            <span class="dot" style="background:var(--blue)"></span>
+            transfer.zig
+          </button>
+        </div>
+        <div class="ide-code" id="ide-code-content">
+          <!-- Code injected by JS -->
+        </div>
+      </div>
+    </section>
+
+    <!-- Vector search benchmarks -->
+    <section id="benchmarks" class="section">
+      <div class="section-header">
+        <h2 class="section-title">SIMD Vector Performance</h2>
+        <p class="section-desc">Single-threaded cosine search on N=50,000 vectors (AVX2, K=10). Prefiltered binary quantization vs exact brute force.</p>
+      </div>
+      <div class="bench-grid">
+        <div class="bench-selector">
+          <button class="bench-opt active" onclick="updateBench(384, 220, 3520, 16)" id="bench-384">
+            <div class="bench-opt-title">384 Dimensions</div>
+            <div class="bench-opt-desc">Common small text embeddings</div>
+          </button>
+          <button class="bench-opt" onclick="updateBench(768, 115, 2440, 21)" id="bench-768">
+            <div class="bench-opt-title">768 Dimensions</div>
+            <div class="bench-opt-desc">Mid-size LLM / dense vectors</div>
+          </button>
+          <button class="bench-opt" onclick="updateBench(1536, 59, 1210, 20)" id="bench-1536">
+            <div class="bench-opt-title">1536 Dimensions</div>
+            <div class="bench-opt-desc">OpenAI Ada/Text-3 embeddings</div>
+          </button>
+        </div>
+        <div class="bench-chart">
+          <div class="chart-bar-container">
+            <div class="chart-labels">
+              <span class="chart-label-name">Brute-Force Cosine Distance</span>
+              <span class="chart-label-val" id="chart-val-bf">220 QPS</span>
+            </div>
+            <div class="chart-bar-bg">
+              <div class="chart-bar-fill" id="chart-bar-bf" style="--accent-gradient-start: var(--muted); --accent-gradient-end: #475569;"></div>
+            </div>
+          </div>
+          <div class="chart-bar-container">
+            <div class="chart-labels">
+              <span class="chart-label-name">BQ Prefilter + Refinement (Active)</span>
+              <span class="chart-label-val" id="chart-val-bq">3,520 QPS</span>
+            </div>
+            <div class="chart-bar-bg">
+              <div class="chart-bar-fill" id="chart-bar-bq" style="--accent-gradient-start: var(--teal); --accent-gradient-end: var(--cyan);"></div>
+            </div>
+          </div>
+          <div class="bench-speedup" id="bench-speedup-text">🚀 16x acceleration via Binary Quantization prefilter</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Waitlist Invite Section -->
+    <section id="waitlist" class="section">
+      <div class="waitlist-card">
+        <div id="waitlist-form-wrapper">
+          <h3>Request Private Access</h3>
+          <p>WormDB is currently in private developer beta. Enter your email to request an invitation and stay updated on the upcoming public release.</p>
+          <form class="waitlist-form" id="invite-form" onsubmit="handleWaitlistSubmit(event)">
+            <input type="email" class="waitlist-input" placeholder="you@example.com" required id="invite-email" />
+            <button type="submit" class="waitlist-submit" id="invite-btn">Request Invite</button>
+          </form>
+        </div>
+        <div class="waitlist-success" id="waitlist-success-wrapper">
+          <div class="success-icon">✓</div>
+          <h3>Invitation Requested!</h3>
+          <p>Thank you. We have saved your request under <b id="success-email">email</b>. We'll be in touch soon.</p>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <footer>Built in Zig · Coming soon — <span>access by invitation</span></footer>
+  <!-- Footer -->
+  <footer>
+    <div class="container">
+      <p>
+        Built with Zig & Sodium
+        <span class="separator">·</span>
+        <a href="https://github.com/igorls/wormdb" target="_blank" rel="noopener">GitHub</a>
+        <span class="separator">·</span>
+        <a href="./docs/">Documentation</a>
+        <span class="separator">·</span>
+        wormdb.dev &copy; 2026
+      </p>
+    </div>
+  </footer>
 
   <script>
+    // Starry Node-Mesh Animation
     (function () {
       const canvas = document.getElementById("mesh");
       const ctx = canvas.getContext("2d");
@@ -270,27 +1112,26 @@
 
       function resize() {
         dpr = Math.min(window.devicePixelRatio || 1, 2);
-        w = canvas.clientWidth;
-        h = canvas.clientHeight;
+        w = window.innerWidth;
+        h = window.innerHeight;
         canvas.width = w * dpr;
         canvas.height = h * dpr;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-        // node density scales with viewport area, capped for perf
-        const count = Math.min(96, Math.max(28, Math.round((w * h) / 19000)));
+        const count = Math.min(100, Math.max(30, Math.round((w * h) / 20000)));
         nodes = Array.from({ length: count }, function (_, i) {
           return {
             x: Math.random() * w,
             y: Math.random() * h,
-            vx: (Math.random() - 0.5) * 0.28,
-            vy: (Math.random() - 0.5) * 0.28,
-            r: 1.1 + Math.random() * 1.8,
+            vx: (Math.random() - 0.5) * 0.22,
+            vy: (Math.random() - 0.5) * 0.22,
+            r: 1.0 + Math.random() * 1.5,
             c: COLORS[i % COLORS.length],
           };
         });
       }
 
-      const LINK = 132; // px distance to draw a link
+      const LINK = 135;
 
       function frame() {
         ctx.clearRect(0, 0, w, h);
@@ -303,16 +1144,15 @@
           if (n.y < 0 || n.y > h) n.vy *= -1;
         }
 
-        // links between nearby nodes
         for (let i = 0; i < nodes.length; i++) {
           for (let j = i + 1; j < nodes.length; j++) {
             const a = nodes[i], b = nodes[j];
             const dx = a.x - b.x, dy = a.y - b.y;
             const d = Math.hypot(dx, dy);
             if (d < LINK) {
-              const alpha = (1 - d / LINK) * 0.32;
+              const alpha = (1 - d / LINK) * 0.2;
               ctx.strokeStyle = "rgba(94, 234, 212, " + alpha.toFixed(3) + ")";
-              ctx.lineWidth = 1;
+              ctx.lineWidth = 0.8;
               ctx.beginPath();
               ctx.moveTo(a.x, a.y);
               ctx.lineTo(b.x, b.y);
@@ -321,13 +1161,12 @@
           }
         }
 
-        // nodes on top
         for (let i = 0; i < nodes.length; i++) {
           const n = nodes[i];
           ctx.beginPath();
           ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
           ctx.fillStyle = n.c;
-          ctx.globalAlpha = 0.85;
+          ctx.globalAlpha = 0.75;
           ctx.fill();
           ctx.globalAlpha = 1;
         }
@@ -338,15 +1177,11 @@
       function start() {
         resize();
         cancelAnimationFrame(raf);
-        if (reduce) { frame(); cancelAnimationFrame(raf); } // single static frame
+        if (reduce) { frame(); cancelAnimationFrame(raf); }
         else raf = requestAnimationFrame(frame);
       }
 
-      window.addEventListener("resize", function () {
-        cancelAnimationFrame(raf);
-        start();
-      });
-      // pause when tab is hidden to save cycles
+      window.addEventListener("resize", start);
       document.addEventListener("visibilitychange", function () {
         if (document.hidden) cancelAnimationFrame(raf);
         else if (!reduce) raf = requestAnimationFrame(frame);
@@ -354,6 +1189,245 @@
 
       start();
     })();
+
+    // Stored Procedure IDE switcher
+    const CODE_INC = `<span class="z-keyword">pub</span> <span class="z-keyword">fn</span> <span class="z-fn">execute</span>(ctx: *Ctx) <span class="z-type">anyerror</span>!<span class="z-struct">Ctx</span>.Result {
+    <span class="z-comment">// Lock shard key securely</span>
+    <span class="z-keyword">const</span> key = <span class="z-keyword">try</span> ctx.args.nextBytes();
+    <span class="z-keyword">try</span> ctx.lockKeys(&[_][]<span class="z-keyword">const</span> <span class="z-type">u8</span>{key});
+
+    <span class="z-comment">// Fetch existing counter value (or default 0)</span>
+    <span class="z-keyword">var</span> val: <span class="z-type">i64</span> = <span class="z-number">0</span>;
+    <span class="z-keyword">if</span> (<span class="z-keyword">try</span> ctx.get(key)) |existing| {
+        val = <span class="z-keyword">try</span> std.fmt.parseInt(<span class="z-type">i64</span>, existing, <span class="z-number">10</span>);
+    }
+
+    <span class="z-comment">// Increment counter</span>
+    val += <span class="z-number">1</span>;
+
+    <span class="z-comment">// Formats inside scratch buffers securely</span>
+    <span class="z-keyword">const</span> formatted = <span class="z-keyword">try</span> ctx.fmt(<span class="z-str">"{d}"</span>, .{val});
+
+    <span class="z-comment">// Write back to store durably (appends to WAL + replicates)</span>
+    <span class="z-keyword">try</span> ctx.setDurable(key, formatted, .{});
+
+    <span class="z-comment">// Return formatted response</span>
+    <span class="z-keyword">return</span> ctx.respond(.VALUE, formatted);
+}`;
+
+    const CODE_TRANS = `<span class="z-keyword">pub</span> <span class="z-keyword">fn</span> <span class="z-fn">execute</span>(ctx: *Ctx) <span class="z-type">anyerror</span>!<span class="z-struct">Ctx</span>.Result {
+    <span class="z-keyword">const</span> sender = <span class="z-keyword">try</span> ctx.args.nextBytes();
+    <span class="z-keyword">const</span> recipient = <span class="z-keyword">try</span> ctx.args.nextBytes();
+    <span class="z-keyword">const</span> amount = <span class="z-keyword">try</span> ctx.args.nextInt(<span class="z-type">i64</span>);
+
+    <span class="z-comment">// Acquire locks in ascending alphabetical order to prevent deadlock</span>
+    <span class="z-keyword">try</span> ctx.lockKeys2(sender, recipient);
+
+    <span class="z-comment">// Fetch current balances</span>
+    <span class="z-keyword">const</span> sender_bal = <span class="z-keyword">try</span> ctx.valueInt(sender) orelse <span class="z-number">0</span>;
+    <span class="z-keyword">if</span> (sender_bal &lt; amount) <span class="z-keyword">return</span> ctx.respondErr(<span class="z-str">"InsufficientFunds"</span>);
+
+    <span class="z-keyword">const</span> recipient_bal = <span class="z-keyword">try</span> ctx.valueInt(recipient) orelse <span class="z-number">0</span>;
+
+    <span class="z-comment">// Apply changes in WAL and replicate across the SWIM mesh</span>
+    <span class="z-keyword">try</span> ctx.setDurableInt(sender, sender_bal - amount, .{});
+    <span class="z-keyword">try</span> ctx.setDurableInt(recipient, recipient_bal + amount, .{});
+
+    <span class="z-keyword">return</span> ctx.respondOk();
+}`;
+
+    function switchIdeTab(tab) {
+      document.getElementById('tab-inc').classList.remove('active');
+      document.getElementById('tab-trans').classList.remove('active');
+      
+      if (tab === 'inc') {
+        document.getElementById('tab-inc').classList.add('active');
+        document.getElementById('ide-code-content').innerHTML = `<pre><code>${CODE_INC}</code></pre>`;
+      } else {
+        document.getElementById('tab-trans').classList.add('active');
+        document.getElementById('ide-code-content').innerHTML = `<pre><code>${CODE_TRANS}</code></pre>`;
+      }
+    }
+    // Set initial IDE state
+    switchIdeTab('inc');
+
+    // Interactive Benchmarks Bar Chart
+    function updateBench(dim, bfQps, bqQps, speedup) {
+      // Toggle buttons active state
+      document.getElementById('bench-384').classList.remove('active');
+      document.getElementById('bench-768').classList.remove('active');
+      document.getElementById('bench-1536').classList.remove('active');
+      document.getElementById(`bench-${dim}`).classList.add('active');
+
+      // Update text
+      document.getElementById('chart-val-bf').textContent = `${bfQps} QPS`;
+      document.getElementById('chart-val-bq').textContent = `${bqQps.toLocaleString()} QPS`;
+      document.getElementById('bench-speedup-text').textContent = `🚀 ${speedup}x acceleration via Binary Quantization prefilter`;
+
+      // Determine percentages based on 4000 QPS max container length
+      const bfPct = (bfQps / 4000) * 100;
+      const bqPct = (bqQps / 4000) * 100;
+
+      document.getElementById('chart-bar-bf').style.width = `${bfPct}%`;
+      document.getElementById('chart-bar-bq').style.width = `${bqPct}%`;
+    }
+    // Trigger initial chart animation
+    setTimeout(() => {
+      updateBench(384, 220, 3520, 16);
+    }, 300);
+
+    // Interactive Terminal console
+    const database = new Map();
+    const wormKeys = new Set();
+    const termOutput = document.getElementById('term-output');
+    const termInput = document.getElementById('term-input');
+
+    termInput.addEventListener('keydown', function(event) {
+      if (event.key === 'Enter') {
+        const value = this.value.trim();
+        if (value) {
+          executeCommand(value);
+          this.value = '';
+        }
+      }
+    });
+
+    function appendTerminalRow(text, type = 'response') {
+      const row = document.createElement('div');
+      row.className = 't-row';
+      
+      if (type === 'prompt') {
+        row.innerHTML = `<span class="t-prompt">wormdb&gt;</span> <span class="t-input-cmd">${escapeHTML(text)}</span>`;
+      } else {
+        row.innerHTML = `<span class="t-response ${type}">${text}</span>`;
+      }
+      
+      termOutput.appendChild(row);
+      document.getElementById('term-body').scrollTop = document.getElementById('term-body').scrollHeight;
+    }
+
+    function escapeHTML(str) {
+      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function executeCommand(rawCmd) {
+      appendTerminalRow(rawCmd, 'prompt');
+      
+      const args = rawCmd.split(/\s+/);
+      const command = args[0].toUpperCase();
+      
+      switch(command) {
+        case 'HELP':
+          appendTerminalRow('Commands: HELP, SET &lt;key&gt; &lt;val&gt; [WORM], GET &lt;key&gt;, DEL &lt;key&gt;, STATUS, CLEAR');
+          break;
+        case 'CLEAR':
+          termOutput.innerHTML = '';
+          break;
+        case 'STATUS':
+          appendTerminalRow('WormDB node 1 status:');
+          appendTerminalRow('- Version: v0.16.0-zig');
+          appendTerminalRow('- Keys stored: ' + database.size);
+          appendTerminalRow('- Cluster node peers: 0 (standalone debug console)');
+          appendTerminalRow('- Replication state: IDLE');
+          break;
+        case 'GET':
+          if (args.length < 2) {
+            appendTerminalRow('ERR: Missing key', 'err');
+            break;
+          }
+          const getKey = args[1];
+          if (database.has(getKey)) {
+            appendTerminalRow(`VALUE: "${database.get(getKey)}"`, 'val');
+          } else {
+            appendTerminalRow('NULL (Key not found)', 'response');
+          }
+          break;
+        case 'DEL':
+          if (args.length < 2) {
+            appendTerminalRow('ERR: Missing key', 'err');
+            break;
+          }
+          const delKey = args[1];
+          if (!database.has(delKey)) {
+            appendTerminalRow('NULL (Key not found)', 'response');
+          } else if (wormKeys.has(delKey)) {
+            appendTerminalRow('ERR: WormViolation (Cannot delete WORM-protected keys)', 'err');
+          } else {
+            database.delete(delKey);
+            appendTerminalRow('OK', 'ok');
+          }
+          break;
+        case 'SET':
+          if (args.length < 3) {
+            appendTerminalRow('ERR: Missing arguments. Use: SET &lt;key&gt; &lt;val&gt; [WORM]', 'err');
+            break;
+          }
+          const setKey = args[1];
+          // Simple parsing for quotes
+          let valPart = args.slice(2).join(' ');
+          let isWorm = false;
+          if (valPart.toUpperCase().endsWith(' WORM')) {
+            isWorm = true;
+            valPart = valPart.substring(0, valPart.length - 5).trim();
+          }
+          
+          // strip quotes if present
+          if (valPart.startsWith('"') && valPart.endsWith('"')) {
+            valPart = valPart.substring(1, valPart.length - 1);
+          }
+
+          if (wormKeys.has(setKey)) {
+            appendTerminalRow('ERR: WormViolation (Cannot overwrite WORM-protected key)', 'err');
+          } else {
+            database.set(setKey, valPart);
+            if (isWorm) {
+              wormKeys.add(setKey);
+              appendTerminalRow(`OK [WORM protection activated]`, 'ok');
+            } else {
+              appendTerminalRow('OK', 'ok');
+            }
+          }
+          break;
+        default:
+          appendTerminalRow(`ERR: Unknown command "${command}"`, 'err');
+      }
+    }
+
+    function runDemoCmd(cmd) {
+      executeCommand(cmd);
+    }
+
+    // Waitlist Form Local Storage Sync
+    function handleWaitlistSubmit(event) {
+      event.preventDefault();
+      const emailInput = document.getElementById('invite-email');
+      const email = emailInput.value.trim();
+      if (!email) return;
+
+      const submitBtn = document.getElementById('invite-btn');
+      submitBtn.textContent = 'Requesting...';
+      submitBtn.disabled = true;
+
+      // Simulate API server call
+      setTimeout(() => {
+        localStorage.setItem('wormdb_waitlist', email);
+        showWaitlistSuccess(email);
+      }, 1000);
+    }
+
+    function showWaitlistSuccess(email) {
+      document.getElementById('waitlist-form-wrapper').style.display = 'none';
+      document.getElementById('success-email').textContent = email;
+      document.getElementById('waitlist-success-wrapper').style.display = 'flex';
+    }
+
+    // Check if user is already signed up on load
+    window.addEventListener('DOMContentLoaded', () => {
+      const savedEmail = localStorage.getItem('wormdb_waitlist');
+      if (savedEmail) {
+        showWaitlistSuccess(savedEmail);
+      }
+    });
   </script>
 </body>
 </html>

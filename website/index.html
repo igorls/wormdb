@@ -4,29 +4,34 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 
-<title>WormDB — write once, read many</title>
-<meta name="description" content="An open-source key-value store and embeddable engine in Zig. Write-once records, compiled procedures, pub/sub, and vector search in the same store. MIT licensed." />
-<meta name="theme-color" content="#FAF9F3" media="(prefers-color-scheme: light)" />
-<meta name="theme-color" content="#111413" media="(prefers-color-scheme: dark)" />
+<title>WormDB — the key-value engine that keeps its receipts</title>
+<meta name="description" content="Open-source key-value engine in Zig: write-once records, compiled stored procedures, verifiable append logs, pub/sub, and vector search. Run it as a server, replicate it on Linux, or embed it in Zig, C, Swift, Kotlin, or WebAssembly. MIT licensed." />
+<meta name="theme-color" content="#0A0C10" />
 <link rel="canonical" href="https://wormdb.dev/" />
 <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+<link rel="preload" href="assets/fonts/plex-sans-var.woff2" as="font" type="font/woff2" crossorigin />
 
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="WormDB" />
-<meta property="og:title" content="WormDB — write once, read many" />
-<meta property="og:description" content="An open-source key-value store and embeddable engine in Zig. Write-once records, compiled procedures, pub/sub, and vector search in the same store. MIT licensed." />
+<meta property="og:title" content="WormDB — the key-value engine that keeps its receipts" />
+<meta property="og:description" content="Write-once records, compiled procedures, verifiable logs, and vector search in one Zig engine. Server, Linux cluster, or embedded. MIT licensed." />
 <meta property="og:url" content="https://wormdb.dev/" />
 <meta property="og:image" content="https://wormdb.dev/og.png" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="WormDB: the key-value engine that keeps its receipts." />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="WormDB — write once, read many" />
-<meta name="twitter:description" content="An open-source key-value store and embeddable engine in Zig. Write-once records, compiled procedures, pub/sub, and vector search in the same store. MIT licensed." />
+<meta name="twitter:title" content="WormDB — the key-value engine that keeps its receipts" />
+<meta name="twitter:description" content="Write-once records, compiled procedures, verifiable logs, and vector search in one Zig engine. Server, Linux cluster, or embedded. MIT licensed." />
 <meta name="twitter:image" content="https://wormdb.dev/og.png" />
 
 <script>
-/* apply a stored theme before first paint */
-try { var t = localStorage.getItem("wormdb-theme"); if (t) document.documentElement.setAttribute("data-theme", t); } catch (e) {}
+/* mark JS support and apply a stored theme before first paint */
+(function () {
+  var d = document.documentElement;
+  d.className += " js";
+  try { var t = localStorage.getItem("wormdb-theme"); if (t === "light" || t === "dark") d.setAttribute("data-theme", t); } catch (e) {}
+})();
 </script>
 
 <script type="application/ld+json">
@@ -34,10 +39,12 @@ try { var t = localStorage.getItem("wormdb-theme"); if (t) document.documentElem
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "WormDB",
-  "operatingSystem": "Linux, Windows",
+  "operatingSystem": "Linux, macOS, Windows",
   "applicationCategory": "DeveloperApplication",
-  "description": "An open-source key-value store and embeddable engine in Zig. Write-once records, compiled procedures, pub/sub, and vector search in the same store. MIT licensed.",
+  "description": "Open-source key-value engine in Zig: write-once records, compiled stored procedures, verifiable append logs, pub/sub, and vector search. MIT licensed.",
   "url": "https://wormdb.dev/",
+  "codeRepository": "https://github.com/igorls/wormdb",
+  "programmingLanguage": "Zig",
   "license": "https://opensource.org/licenses/MIT",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
 }
@@ -45,11 +52,6 @@ try { var t = localStorage.getItem("wormdb-theme"); if (t) document.documentElem
 
 <style>
 /* ---------- fonts (self-hosted, latin subsets) ---------- */
-@font-face {
-  font-family: "Workbench";
-  src: url("assets/fonts/workbench.woff2") format("woff2");
-  font-weight: 400; font-style: normal; font-display: swap;
-}
 @font-face {
   font-family: "IBM Plex Sans";
   src: url("assets/fonts/plex-sans-var.woff2") format("woff2");
@@ -67,6 +69,11 @@ try { var t = localStorage.getItem("wormdb-theme"); if (t) document.documentElem
 }
 @font-face {
   font-family: "IBM Plex Mono";
+  src: url("assets/fonts/plex-mono-italic-400.woff2") format("woff2");
+  font-weight: 400; font-style: italic; font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
   src: url("assets/fonts/plex-mono-500.woff2") format("woff2");
   font-weight: 500; font-style: normal; font-display: swap;
 }
@@ -75,987 +82,1819 @@ try { var t = localStorage.getItem("wormdb-theme"); if (t) document.documentElem
   src: url("assets/fonts/plex-mono-600.woff2") format("woff2");
   font-weight: 600; font-style: normal; font-display: swap;
 }
-@font-face {
-  font-family: "IBM Plex Mono";
-  src: url("assets/fonts/plex-mono-italic-400.woff2") format("woff2");
-  font-weight: 400; font-style: italic; font-display: swap;
-}
 
-/* ---------- tokens: the three inks of a paper ledger ---------- */
+/* ---------- tokens: dark is the house style, light follows the system or the toggle ---------- */
 :root {
-  --paper: #FAF9F3;        /* continuous-form stock */
-  --bar: #E9F1E3;          /* greenbar scan band */
-  --form: #FFFFFF;         /* white form blocks */
-  --edge: #D8D5C6;         /* perforations, card edges */
-  --rail: #F1EFE5;         /* sprocket margin */
+  color-scheme: dark;
+  --bg: #0A0C10;
+  --bg-2: #0E1117;
+  --surface: #121620;
+  --surface-2: #171C27;
+  --line: #222838;
+  --line-2: #2E3547;
+  --ink: #ECEFF5;
+  --ink-2: #C3C9D5;
+  --muted: #8C95A8;
+  --seal: #F0B429;
+  --seal-ink: #F5C451;
+  --seal-soft: rgba(240, 180, 41, .12);
+  --seal-line: rgba(240, 180, 41, .38);
+  --ok: #34D399;
+  --ok-soft: rgba(52, 211, 153, .12);
+  --bad: #F87171;
+  --bad-soft: rgba(248, 113, 113, .12);
+  --info: #67E8F9;
+  --info-soft: rgba(103, 232, 249, .10);
+  --violet: #A78BFA;
+  --grid: rgba(255, 255, 255, .045);
+  --glow-a: rgba(240, 180, 41, .14);
+  --glow-b: rgba(103, 232, 249, .09);
+  --nav-bg: rgba(10, 12, 16, .74);
+  --shadow: 0 1px 0 rgba(255, 255, 255, .04) inset, 0 24px 60px -28px rgba(0, 0, 0, .7);
 
-  --ink: #20241C;          /* ribbon black */
-  --soft: #555C4E;
-  --mut: #6E7563;
+  /* code panels stay dark in both themes */
+  --code-bg: #0B0E14;
+  --code-head: #10141C;
+  --code-line: #1F2533;
+  --code-muted: #8892A6;
+  --c-base: #D6DBE6;
+  --c-kw: #F5C451;
+  --c-str: #8BE3C1;
+  --c-fn: #7DD3FC;
+  --c-num: #FDBA74;
+  --c-com: #6F7A8E;
+  --c-err: #FCA5A5;
 
-  --red: #C9372C;          /* ribbon red — violations, negative amounts */
-  --green: #2E7D4F;        /* ledger green — OK, alive, recorded */
-  --blue: #2F5FA8;         /* stamp blue — annotations, links */
-
-  --s-red: #B3402F;        /* chart series: brute force */
-  --s-blue: #2F5FA8;       /* chart series: BQ prefilter */
-
-  --shadow: #DDE4D2;       /* card offset shadows */
-  --hard: #C4C8B4;         /* button shadows, tear lines */
-  --dots: #B9BDA9;         /* dotted leaders */
-  --hole-face: #FFFFFF;    /* sprocket holes */
-  --hole-rim: #C9C6B6;
-  --margin: #F0D4D0;       /* printer margin rule */
-  --chipbd: #C9D8BF;       /* opcode chip border */
-  --sel: #CFE3C7;
-
-  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
-  --dot: "Workbench", var(--mono);
-
-  --w: 1080px;
-  --railw: 46px;
+  --radius: 14px;
+  --radius-sm: 9px;
+  --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --wrap: 1180px;
+  --ease: cubic-bezier(.2, .7, .2, 1);
 }
-
-/* ---------- dark mode: the microfiche archive copy ----------
-   Archives photographed their printouts onto film — write-once, like the
-   paper. Silver emulsion on film base; the sprocket holes glow, backlit
-   by the fiche reader. */
-:root[data-theme="dark"] {
-  --paper: #111413;
-  --bar: #171B18;
-  --form: #1B201D;
-  --edge: #343931;
-  --rail: #0C0E0D;
-  --ink: #E8E4D4;
-  --soft: #B1B5A6;
-  --mut: #8D9284;
-  --red: #E86450;
-  --green: #62C288;
-  --blue: #85AAE8;
-  --s-red: #C4523C;
-  --s-blue: #5580C8;
-  --shadow: #0A0C0A;
-  --hard: #3C4139;
-  --dots: #454A41;
-  --hole-face: #EFECDC;
-  --hole-rim: #2A2E29;
-  --margin: #4E312C;
-  --chipbd: #3A4A3C;
-  --sel: #2F4A3A;
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F7F7F4;
+  --bg-2: #EFEFEA;
+  --surface: #FFFFFF;
+  --surface-2: #F4F4EF;
+  --line: #E2E2DA;
+  --line-2: #D2D2C8;
+  --ink: #12151C;
+  --ink-2: #2D333F;
+  --muted: #5F6776;
+  --seal: #D99A0B;
+  --seal-ink: #8C5B00;
+  --seal-soft: rgba(217, 154, 11, .13);
+  --seal-line: rgba(176, 120, 0, .40);
+  --ok: #0E7A55;
+  --ok-soft: rgba(14, 122, 85, .10);
+  --bad: #B42318;
+  --bad-soft: rgba(180, 35, 24, .08);
+  --info: #0E7490;
+  --info-soft: rgba(14, 116, 144, .09);
+  --violet: #6D28D9;
+  --grid: rgba(18, 21, 28, .055);
+  --glow-a: rgba(240, 180, 41, .20);
+  --glow-b: rgba(14, 116, 144, .08);
+  --nav-bg: rgba(247, 247, 244, .80);
+  --shadow: 0 1px 2px rgba(18, 21, 28, .05), 0 24px 50px -30px rgba(18, 21, 28, .30);
 }
-:root[data-theme="dark"] .mode-paper { display: none; }
-:root[data-theme="dark"] .mode-fiche { display: inline; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --paper: #111413;
-    --bar: #171B18;
-    --form: #1B201D;
-    --edge: #343931;
-    --rail: #0C0E0D;
-    --ink: #E8E4D4;
-    --soft: #B1B5A6;
-    --mut: #8D9284;
-    --red: #E86450;
-    --green: #62C288;
-    --blue: #85AAE8;
-    --s-red: #C4523C;
-    --s-blue: #5580C8;
-    --shadow: #0A0C0A;
-    --hard: #3C4139;
-    --dots: #454A41;
-    --hole-face: #EFECDC;
-    --hole-rim: #2A2E29;
-    --margin: #4E312C;
-    --chipbd: #3A4A3C;
-    --sel: #2F4A3A;
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #F7F7F4;
+    --bg-2: #EFEFEA;
+    --surface: #FFFFFF;
+    --surface-2: #F4F4EF;
+    --line: #E2E2DA;
+    --line-2: #D2D2C8;
+    --ink: #12151C;
+    --ink-2: #2D333F;
+    --muted: #5F6776;
+    --seal: #D99A0B;
+    --seal-ink: #8C5B00;
+    --seal-soft: rgba(217, 154, 11, .13);
+    --seal-line: rgba(176, 120, 0, .40);
+    --ok: #0E7A55;
+    --ok-soft: rgba(14, 122, 85, .10);
+    --bad: #B42318;
+    --bad-soft: rgba(180, 35, 24, .08);
+    --info: #0E7490;
+    --info-soft: rgba(14, 116, 144, .09);
+    --violet: #6D28D9;
+    --grid: rgba(18, 21, 28, .055);
+    --glow-a: rgba(240, 180, 41, .20);
+    --glow-b: rgba(14, 116, 144, .08);
+    --nav-bg: rgba(247, 247, 244, .80);
+    --shadow: 0 1px 2px rgba(18, 21, 28, .05), 0 24px 50px -30px rgba(18, 21, 28, .30);
   }
-  :root:not([data-theme="light"]) .mode-paper { display: none; }
-  :root:not([data-theme="light"]) .mode-fiche { display: inline; }
 }
-.mode-fiche { display: none; }
 
-* { box-sizing: border-box; }
-html { scroll-behavior: smooth; scroll-padding-top: 88px; }
+/* ---------- base ---------- */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scroll-behavior: smooth; scroll-padding-top: 84px; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-
 body {
   margin: 0;
+  background: var(--bg);
   color: var(--ink);
-  font-family: var(--sans);
-  font-size: 16.5px;
-  line-height: 1.62;
-  background:
-    repeating-linear-gradient(180deg, var(--bar) 0 34px, var(--paper) 34px 68px);
+  font: 400 16.5px/1.62 var(--sans);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
-
-::selection { background: var(--sel); }
-
-a { color: var(--blue); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
-a:hover { color: var(--red); }
-:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
-
-code, pre, kbd { font-family: var(--mono); }
-
-/* ---------- the continuous form: sprocket rails ---------- */
-.sheet {
-  position: relative;
-  min-height: 100vh;
+img, svg { display: block; max-width: 100%; }
+a { color: inherit; }
+p { margin: 0 0 1em; }
+h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; text-wrap: balance; }
+code, kbd, pre, .mono { font-family: var(--mono); }
+:not(pre) > code {
+  font-size: .88em;
+  padding: .1em .38em;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  white-space: nowrap;
 }
-.sheet::before, .sheet::after {
-  content: "";
-  position: absolute; top: 0; bottom: 0;
-  width: var(--railw);
-  background-color: var(--rail);
-  background-image: radial-gradient(circle at 50% 17px, var(--hole-face) 5.5px, var(--hole-rim) 6.5px, transparent 8px);
-  background-size: 100% 34px;
-  z-index: 5;
-  pointer-events: none;
-}
-.sheet::before { left: 0; border-right: 1px dashed var(--edge); }
-.sheet::after { right: 0; border-left: 1px dashed var(--edge); }
-@media (max-width: 860px) {
-  .sheet::before, .sheet::after { display: none; }
-}
+::selection { background: var(--seal); color: #12151C; }
+:focus-visible { outline: 2px solid var(--seal); outline-offset: 3px; border-radius: 6px; }
 
-.wrap { max-width: var(--w); margin: 0 auto; padding: 0 clamp(24px, 5vw, 40px); }
-@media (min-width: 861px) {
-  .wrap { padding: 0 calc(var(--railw) + 34px); max-width: calc(var(--w) + 2 * var(--railw)); }
+.wrap { width: min(100% - 40px, var(--wrap)); margin-inline: auto; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.skip {
+  position: absolute; left: 12px; top: -60px; z-index: 100;
+  padding: 10px 14px; border-radius: 8px;
+  background: var(--seal); color: #12151C; font-weight: 600; text-decoration: none;
 }
+.skip:focus { top: 12px; }
+
+/* ---------- buttons ---------- */
+.btn {
+  display: inline-flex; align-items: center; gap: 9px;
+  height: 46px; padding: 0 20px;
+  border-radius: 11px; border: 1px solid var(--line-2);
+  background: var(--surface); color: var(--ink);
+  font: 500 15.5px/1 var(--sans); text-decoration: none; cursor: pointer;
+  transition: border-color .2s, background .2s, transform .2s var(--ease);
+}
+.btn:hover { border-color: var(--muted); }
+.btn:active { transform: translateY(1px); }
+.btn svg { width: 18px; height: 18px; flex: none; }
+.btn-primary { background: var(--seal); border-color: var(--seal); color: #12151C; font-weight: 600; }
+.btn-primary:hover { background: #F5C451; border-color: #F5C451; }
+.btn-sm { height: 36px; padding: 0 13px; font-size: 14px; border-radius: 9px; }
 
 /* ---------- nav ---------- */
 .nav {
   position: sticky; top: 0; z-index: 50;
-  background: color-mix(in srgb, var(--paper) 92%, transparent);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border-bottom: 2px solid var(--ink);
+  background: var(--nav-bg);
+  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  backdrop-filter: saturate(160%) blur(14px);
+  border-bottom: 1px solid var(--line);
 }
-.nav-in { display: flex; align-items: center; gap: 26px; height: 60px; }
-.brand {
-  display: flex; align-items: center; gap: 10px;
-  font-family: var(--dot); font-size: 1.02rem; letter-spacing: 0.04em;
-  color: var(--ink); text-decoration: none;
+.nav-in { display: flex; align-items: center; gap: 22px; height: 64px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 600; font-size: 18px; letter-spacing: -.02em; flex: none; }
+.brand svg { width: 30px; height: 30px; }
+.brand .wm span { color: var(--seal-ink); }
+.links { display: flex; gap: 2px; margin-left: 8px; }
+.links a, .menu-panel a {
+  color: var(--ink-2); text-decoration: none; font-size: 14.5px;
+  padding: 7px 10px; border-radius: 8px; transition: color .15s, background .15s;
 }
-.brand:hover { color: var(--ink); }
-.brand svg { width: 24px; height: 24px; display: block; }
-.nav-links { display: flex; gap: 16px; margin-left: auto; }
-.nav-links a {
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 500;
-  letter-spacing: 0.07em; color: var(--soft); text-decoration: none;
+.links a:hover, .menu-panel a:hover { color: var(--ink); background: var(--surface-2); }
+.links a.ext::after, .menu-panel a.ext::after { content: "↗"; margin-left: 3px; font-size: .85em; color: var(--muted); }
+.nav-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.icon-btn {
+  width: 36px; height: 36px; display: inline-grid; place-items: center;
+  border-radius: 9px; border: 1px solid var(--line-2); background: transparent; color: var(--ink-2); cursor: pointer;
 }
-.nav-links a:hover { color: var(--red); }
-.nav-gh {
-  display: inline-flex; align-items: center; gap: 8px;
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 600;
-  letter-spacing: 0.05em;
-  color: var(--paper); background: var(--ink);
-  padding: 8px 14px; text-decoration: none;
-  border: 1px solid var(--ink);
+.icon-btn:hover { color: var(--ink); border-color: var(--muted); }
+.icon-btn svg { width: 18px; height: 18px; }
+.theme-toggle .i-moon { display: none; }
+.theme-toggle[data-mode="light"] .i-sun { display: none; }
+.theme-toggle[data-mode="light"] .i-moon { display: block; }
+html:not(.js) .theme-toggle { display: none; }
+
+.menu { position: relative; display: none; }
+.menu > summary { list-style: none; }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu-panel {
+  position: absolute; right: 0; top: calc(100% + 10px);
+  width: min(280px, calc(100vw - 32px));
+  display: grid; gap: 2px; padding: 8px;
+  background: var(--surface); border: 1px solid var(--line-2); border-radius: 12px;
+  box-shadow: var(--shadow);
 }
-.nav-gh:hover { background: var(--red); border-color: var(--red); color: var(--paper); }
-.nav-gh svg { width: 14px; height: 14px; }
-.nav-mode {
-  background: none; cursor: pointer;
-  border: 1px solid var(--edge);
-  color: var(--soft);
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 500;
-  letter-spacing: 0.07em;
-  padding: 7px 11px;
-  white-space: nowrap;
-}
-.nav-mode:hover { color: var(--red); border-color: var(--red); }
-.nav-mode b { font-weight: 600; color: var(--ink); }
-.nav-mode:hover b { color: var(--red); }
+.menu-panel a { font-size: 15.5px; padding: 10px 12px; }
+
 @media (max-width: 1100px) {
-  html { scroll-padding-top: 170px; }
-  .nav-in { height: auto; min-height: 60px; flex-wrap: wrap; gap: 12px; padding-top: 12px; padding-bottom: 8px; }
-  .nav-links { order: 4; width: 100%; margin: 0; flex-wrap: wrap; gap: 2px 20px; padding: 4px 0; }
-  .nav-links a { flex: none; padding: 6px 0; }
-  .nav-mode { margin-left: auto; }
+  .links { display: none; }
+  .menu { display: block; }
 }
-@media (max-width: 380px) {
-  .nav-in { gap: 8px; }
-  .nav-gh { padding: 8px; }
-  .nav-mode { padding: 7px; }
-  .mode-prefix { display: none; }
+@media (max-width: 560px) {
+  .nav-actions .gh-label { display: none; }
+  .nav-actions .btn-sm { padding: 0 10px; }
 }
 
-/* ---------- page headers & perforations ---------- */
-.pg { padding: 30px 0 88px; }
-.tear {
-  border: 0; margin: 0;
-  border-top: 2px dashed var(--hard);
+/* ---------- section scaffolding ---------- */
+.section { padding: 104px 0; border-top: 1px solid var(--line); position: relative; }
+.section.alt { background: var(--bg-2); }
+.kicker {
+  display: inline-flex; align-items: center; gap: 10px;
+  font: 500 12.5px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
+  color: var(--seal-ink); margin-bottom: 18px;
 }
-.pghead {
-  display: flex; align-items: baseline; gap: 14px;
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 500;
-  letter-spacing: 0.1em; color: var(--mut);
-  padding: 14px 0 44px;
-  white-space: nowrap; overflow: hidden;
-}
-.pghead .no { color: var(--ink); font-weight: 600; }
-.pghead .fill { flex: 1; min-width: 20px; border-bottom: 1px dotted var(--dots); transform: translateY(-4px); }
-
-h2 {
-  font-family: var(--mono); font-weight: 600;
-  font-size: clamp(1.45rem, 2.9vw, 2.05rem);
-  line-height: 1.2; letter-spacing: 0.005em;
-  text-transform: uppercase;
-  margin: 0 0 18px;
-}
-h2 .rd { color: var(--red); }
-.lede { color: var(--soft); font-size: 1.04rem; max-width: 44rem; margin: 0; }
-.lede code, p code { font-size: 0.88em; background: var(--form); border: 1px solid var(--edge); padding: 0 5px; }
+.kicker::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--seal); box-shadow: 0 0 0 4px var(--seal-soft); }
+.section h2 { font-size: clamp(30px, 3.9vw, 46px); max-width: 22ch; }
+.lede { font-size: 18.5px; color: var(--muted); max-width: 66ch; margin-top: 18px; }
+.lede code { font-size: .82em; }
+.head { margin-bottom: 52px; }
+.head.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; align-items: end; }
+.head.split .lede { margin-top: 0; }
+@media (max-width: 900px) { .head.split { grid-template-columns: 1fr; gap: 0; } .head.split .lede { margin-top: 18px; } }
 
 /* ---------- hero ---------- */
-.hero { padding: 74px 0 92px; }
-.tof {
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 500;
-  letter-spacing: 0.1em; color: var(--mut);
-  display: flex; align-items: baseline; gap: 14px;
-  margin: 0 0 46px; white-space: nowrap; overflow: hidden;
+.hero { position: relative; padding: 76px 0 96px; overflow: hidden; isolation: isolate; }
+.hero::before {
+  content: ""; position: absolute; inset: 0; z-index: -2;
+  background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 44px 44px; background-position: -1px -1px;
+  -webkit-mask-image: radial-gradient(ellipse 80% 75% at 60% 30%, #000 30%, transparent 78%);
+  mask-image: radial-gradient(ellipse 80% 75% at 60% 30%, #000 30%, transparent 78%);
 }
-.tof .fill { flex: 1; min-width: 20px; border-bottom: 1px dotted var(--dots); transform: translateY(-4px); }
-.tof b { color: var(--green); font-weight: 600; }
+.hero::after {
+  content: ""; position: absolute; z-index: -1; inset: -20% -10% auto auto; width: 75%; height: 120%;
+  background: radial-gradient(closest-side at 62% 38%, var(--glow-a), transparent 70%), radial-gradient(closest-side at 30% 70%, var(--glow-b), transparent 70%);
+  pointer-events: none;
+}
+.hero-top { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); gap: 28px 64px; align-items: end; margin-bottom: 44px; }
+.eyebrow {
+  display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 14px 6px 8px; border-radius: 999px;
+  border: 1px solid var(--line-2); background: color-mix(in srgb, var(--surface) 70%, transparent);
+  font: 500 13px/1.3 var(--mono); color: var(--ink-2);
+}
+.eyebrow b { font-weight: 600; color: #12151C; background: var(--seal); border-radius: 999px; padding: 3px 9px; font-size: 11.5px; letter-spacing: .06em; }
+.hero h1 { font-size: clamp(42px, 5.6vw, 70px); line-height: 1.02; letter-spacing: -.035em; margin: 24px 0 0; }
+.hero h1 em {
+  font-style: normal; color: var(--seal-ink);
+  background: linear-gradient(transparent 82%, var(--seal-soft) 82%);
+}
+.hero .sub { font-size: clamp(17px, 1.45vw, 19px); color: var(--ink-2); max-width: 34em; margin: 0; }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; margin: 34px 0 28px; }
+.hero .cta { margin: 26px 0 20px; }
+.status-note { display: flex; gap: 10px; align-items: flex-start; color: var(--muted); font-size: 14.5px; max-width: 34em; margin: 0; }
+.status-note svg { width: 18px; height: 18px; flex: none; margin-top: 2px; color: var(--seal-ink); }
+.status-note a { color: var(--ink-2); }
 
-.hero-in {
-  display: grid;
-  grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr);
-  gap: 60px; align-items: start;
+.worm-peek { display: none; min-width: 0; text-decoration: none; }
+.peek-kicker { display: flex; align-items: center; gap: 8px; font: 500 11px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.peek-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.worm-peek.live .peek-dot { background: var(--ok); box-shadow: 0 0 0 4px var(--ok-soft); }
+.worm-peek.down .peek-dot { background: var(--bad); }
+.peek-window { position: relative; display: block; height: 230px; margin: 10px 0; }
+.peek-window::before {
+  content: ""; position: absolute; inset: 12% 3%; border: 1px dashed var(--seal-line); border-radius: 50%; transform: rotate(-14deg);
+  background: radial-gradient(ellipse, var(--glow-a), transparent 70%);
 }
-h1 {
-  font-family: var(--dot);
-  font-weight: 400;
-  font-size: clamp(2.5rem, 5.4vw, 4.2rem);
-  line-height: 1.06;
-  letter-spacing: 0.01em;
-  margin: 0 0 28px;
-}
-h1 .l2 { color: var(--red); display: block; }
-.hero-sub { font-size: 1.1rem; color: var(--soft); max-width: 32rem; margin: 0 0 32px; }
-.hero-sub strong { color: var(--ink); font-weight: 600; }
+.peek-window canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.peek-poster { position: absolute; width: 56px; height: 56px; top: calc(50% - 28px); left: calc(50% - 28px); }
+.worm-peek:not(.live) canvas { visibility: hidden; }
+.worm-peek.live .peek-poster { display: none; }
+.peek-link { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid var(--seal-line); font-weight: 600; color: var(--ink); }
+.peek-link svg { width: 18px; height: 18px; color: var(--seal-ink); transform: rotate(90deg); }
+.peek-note { display: block; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.worm-peek:hover .peek-link { color: var(--seal-ink); }
 
-.cta-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
-.btn {
-  display: inline-flex; align-items: center; gap: 9px;
-  font-family: var(--mono); font-size: 0.85rem; font-weight: 600;
-  letter-spacing: 0.03em;
-  padding: 13px 22px;
-  text-decoration: none;
-  border: 1.5px solid var(--ink);
-  transition: transform 0.1s ease, box-shadow 0.1s ease;
+/* ---------- the worm: the real engine, compiled to wasm, drawn live ---------- */
+.worm {
+  position: relative; margin: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) 372px;
+  grid-template-areas: "bar bar" "tank rail" "console rail" "out rail" "cap rail";
+  border: 1px solid var(--line-2); border-radius: 20px; overflow: hidden;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  box-shadow: var(--shadow);
 }
-.btn-solid { background: var(--ink); color: var(--paper); box-shadow: 4px 4px 0 var(--hard); }
-.btn-solid:hover { background: var(--red); border-color: var(--red); color: var(--paper); transform: translate(1px, 1px); box-shadow: 3px 3px 0 var(--hard); }
-.btn-ghost { background: var(--form); color: var(--ink); box-shadow: 4px 4px 0 var(--hard); }
-.btn-ghost:hover { color: var(--red); border-color: var(--red); transform: translate(1px, 1px); box-shadow: 3px 3px 0 var(--hard); }
-.btn svg { width: 15px; height: 15px; }
-.hero-meta {
-  margin-top: 28px;
-  font-family: var(--mono); font-size: 0.75rem; color: var(--mut);
-  letter-spacing: 0.03em;
+.worm-bar {
+  grid-area: bar; display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;
+  padding: 11px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2);
+  font: 500 12.5px/1.3 var(--mono); color: var(--muted);
 }
-.hero-meta b { color: var(--soft); font-weight: 500; }
-.hero-status { margin: 14px 0 0; color: var(--soft); font-size: 0.88rem; }
-.hero-status a { white-space: nowrap; }
-.skip-link { position: absolute; top: 8px; left: 16px; z-index: 100; padding: 10px 16px; background: var(--paper); transform: translateY(-160%); }
-.skip-link:focus { transform: none; }
-.code pre { scrollbar-color: var(--edge) var(--form); }
-.code-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.resources { margin: 26px 0 0; padding: 0; list-style: none; }
-.resources li { padding: 14px 0; border-top: 1px solid var(--edge); }
-.resources li:last-child { border-bottom: 1px solid var(--edge); }
-.resources a { font-weight: 600; }
-.resources span { display: block; color: var(--soft); font-size: 0.9rem; margin-top: 3px; }
-.section-note { margin-top: 24px; color: var(--soft); font-size: 0.9rem; }
-.figure-note { margin: 14px 0 0; color: var(--mut); font-size: 0.85rem; }
+.worm-bar b { color: var(--ink); font-weight: 600; }
+.worm-title { flex: 1 1 14ch; min-width: 0; }
+.worm-meta { margin-left: auto; }
+.led { width: 8px; height: 8px; border-radius: 50%; flex: none; align-self: flex-start; margin-top: 4px; background: var(--muted); }
+.worm.live .led { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft), 0 0 10px var(--ok); }
+.worm.down .led { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+html.js .nojs, html:not(.js) .jsonly { display: none; }
 
-/* ---------- the printer (audit log demo) ---------- */
-.printer {
-  background: var(--form);
-  border: 1px solid var(--edge);
-  box-shadow: 5px 5px 0 var(--shadow);
+.tank {
+  grid-area: tank; position: relative; height: clamp(380px, 56vh, 470px); overflow: hidden;
+  background:
+    radial-gradient(ellipse 55% 65% at 72% 58%, var(--glow-a), transparent 72%),
+    radial-gradient(color-mix(in srgb, var(--ink) 14%, transparent) 1px, transparent 1.6px) 0 0 / 22px 22px;
+  -webkit-user-select: none; user-select: none;
 }
-.printer-bar {
-  display: flex; align-items: center; gap: 12px;
-  padding: 10px 16px;
-  border-bottom: 2px solid var(--ink);
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 600;
-  letter-spacing: 0.08em; color: var(--ink);
-  white-space: nowrap;
+.tank::after {
+  --m: color-mix(in srgb, var(--ink) 30%, transparent);
+  content: ""; position: absolute; inset: 14px; pointer-events: none;
+  background:
+    linear-gradient(var(--m) 0 0) left top / 14px 1px, linear-gradient(var(--m) 0 0) left top / 1px 14px,
+    linear-gradient(var(--m) 0 0) right top / 14px 1px, linear-gradient(var(--m) 0 0) right top / 1px 14px,
+    linear-gradient(var(--m) 0 0) left bottom / 14px 1px, linear-gradient(var(--m) 0 0) left bottom / 1px 14px,
+    linear-gradient(var(--m) 0 0) right bottom / 14px 1px, linear-gradient(var(--m) 0 0) right bottom / 1px 14px;
+  background-repeat: no-repeat;
 }
-.printer-bar .lite { color: var(--mut); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
-.printer-replay {
-  margin-left: auto; background: none; border: 1px solid var(--edge); cursor: pointer;
-  color: var(--soft); font-family: var(--mono); font-size: 0.75rem;
-  padding: 3px 9px;
+.tank canvas, .poster { position: absolute; inset: 0; width: 100%; height: 100%; }
+.tank canvas { display: block; touch-action: pan-y; cursor: pointer; }
+.worm:not(.live) canvas { visibility: hidden; }
+.worm.live .poster { display: none; }
+.poster .lk { stroke: var(--seal-line); stroke-width: 2.4; }
+.poster .sg { fill: var(--surface-2); stroke: var(--line-2); stroke-width: 1.2; }
+.poster .rv { fill: var(--seal); }
+.poster .hd { fill: var(--seal); }
+.poster .ey { fill: #FFFDF5; }
+.poster .pu { fill: #12151C; }
+.poster text { fill: var(--ink); font: 600 13px var(--mono); text-anchor: middle; dominant-baseline: middle; }
+
+.hud { position: absolute; z-index: 1; top: 26px; margin: 0; display: grid; gap: 4px; pointer-events: none; font: 500 11.5px/1.35 var(--mono); transition: opacity .4s; }
+.hud > div { display: flex; gap: 12px; }
+.hud dt { color: var(--muted); }
+.hud dd { margin: 0; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.hud dd.ok { color: var(--ok); }
+.hud dd.bad { color: var(--bad); }
+.hud-l { left: 30px; }
+.hud-l dt { width: 58px; }
+.hud-r { right: 30px; justify-items: end; text-align: right; }
+.hud-r .rate { flex-direction: column; gap: 2px; align-items: flex-end; margin-bottom: 4px; }
+.hud-r .rate dd { font: 600 19px/1.1 var(--mono); letter-spacing: -.02em; color: var(--seal-ink); }
+.worm:not(.live) .hud { opacity: 0; }
+
+.tip {
+  position: absolute; z-index: 2; top: 0; left: 0; display: grid; gap: 1px; max-width: 280px;
+  padding: 9px 12px 10px; border-radius: 11px; border: 1px solid var(--line-2);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  box-shadow: var(--shadow); pointer-events: none;
+  font: 400 11.5px/1.5 var(--mono); color: var(--muted);
 }
-.printer-replay:hover { color: var(--red); border-color: var(--red); }
-.printer-body {
-  padding: 20px 20px 22px 26px;
-  min-height: 296px;
-  font-family: var(--mono); font-size: 0.82rem; line-height: 1.9;
-  border-left: 2px solid var(--margin);
-  margin-left: 14px;
+.tip[hidden] { display: none; }
+.tip .t { color: var(--seal-ink); font-weight: 600; }
+.tip .p { margin: 2px 0 4px; color: var(--ink); font: 500 14px/1.35 var(--sans); overflow-wrap: anywhere; }
+.tip .bad { color: var(--bad); }
+
+.console { grid-area: console; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 16px; border-top: 1px solid var(--line); background: var(--surface-2); }
+.seal {
+  flex: 1 1 380px; min-width: 0; display: flex; align-items: center; gap: 10px;
+  height: 44px; padding: 0 4px 0 12px; border-radius: 11px; border: 1px solid var(--line-2); background: var(--bg);
+  transition: border-color .2s, box-shadow .2s;
 }
-.p-line { margin: 0; white-space: pre-wrap; word-break: break-word; }
-.p-cmd { color: var(--ink); font-weight: 500; }
-.p-cmd::before { content: "wormdb> "; color: var(--mut); font-weight: 400; }
-.p-ok { color: var(--green); }
-.p-ok .m { color: var(--mut); }
-.p-val { color: var(--ink); }
-.p-err { color: var(--red); font-weight: 500; text-shadow: 0.5px 0 0 currentColor; }
-.p-note { color: var(--mut); font-style: italic; }
-@media (max-width: 960px) {
-  .hero-in { grid-template-columns: minmax(0, 1fr); gap: 46px; }
-  .hero { padding-top: 52px; }
+.seal:focus-within { border-color: var(--seal); box-shadow: 0 0 0 3px var(--seal-soft); }
+.prompt { flex: none; font: 500 12.5px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+.prompt b { font-weight: 500; color: var(--seal-ink); }
+.seal input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); font: 400 15px/1 var(--sans); outline: none; }
+.seal input::placeholder { color: var(--muted); opacity: .8; }
+.seal input:focus-visible { outline: none; }
+.seal .btn { height: 34px; padding: 0 15px; border-radius: 8px; }
+.seal .btn:disabled { opacity: .55; cursor: default; }
+.act {
+  display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px;
+  border-radius: 9px; border: 1px solid var(--line-2); background: var(--surface); color: var(--ink-2);
+  font: 500 13.5px/1 var(--sans); white-space: nowrap; cursor: pointer; transition: border-color .2s, color .2s, background .2s;
+}
+.act:hover:not(:disabled) { color: var(--ink); border-color: var(--muted); }
+.act:disabled, .pick select:disabled { opacity: .45; cursor: default; }
+.act svg { width: 15px; height: 15px; flex: none; }
+.act-go { color: var(--seal-ink); border-color: var(--seal-line); background: var(--seal-soft); }
+.act-go:hover:not(:disabled) { color: var(--seal-ink); border-color: var(--seal); }
+.act-ok svg { color: var(--ok); }
+.act-bad svg { color: var(--bad); }
+.acts { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.acts .lbl { margin-right: 4px; font: 500 11.5px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.acts .spacer { flex: 1; }
+.pick select {
+  height: 36px; max-width: 210px; padding: 0 30px 0 11px; border-radius: 9px; border: 1px solid var(--line-2);
+  -webkit-appearance: none; appearance: none; cursor: pointer;
+  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='m1 1 4 4 4-4' fill='none' stroke='%238C95A8' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 11px center / 10px 6px;
+  color: var(--ink); font: 500 13px/1 var(--mono); text-overflow: ellipsis;
 }
 
-/* ---------- job control (procedures) ---------- */
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 58px; align-items: start;
-}
-@media (max-width: 960px) { .split { grid-template-columns: minmax(0, 1fr); gap: 40px; } }
-.split-copy p { color: var(--soft); margin: 0 0 18px; }
-.split-copy p strong { color: var(--ink); font-weight: 600; }
+.worm-out { grid-area: out; margin: 0; min-height: 46px; padding: 12px 16px; border-top: 1px solid var(--line); font: 400 13px/1.55 var(--mono); color: var(--ink-2); overflow-wrap: anywhere; }
+.worm-out .ok { color: var(--ok); }
+.worm-out .bad { color: var(--bad); }
+.worm-out .fn { color: var(--seal-ink); }
+.worm-out .dim { color: var(--muted); }
+html:not(.js) .worm .console, html:not(.js) .worm-out { display: none; }
 
-.jobcard {
-  background: var(--form);
-  border: 1px solid var(--edge);
-  box-shadow: 5px 5px 0 var(--shadow);
-  font-family: var(--mono); font-size: 0.8rem;
-}
-.jobcard-hd {
-  padding: 10px 18px;
-  border-bottom: 2px solid var(--ink);
-  font-size: 0.75rem; font-weight: 600; letter-spacing: 0.12em;
-}
-.jobcard-hd .lite { color: var(--mut); font-weight: 500; }
-.jobcard pre { margin: 0; padding: 16px 18px; font-size: 0.76rem; line-height: 1.9; overflow-x: auto; }
-.jc { color: var(--mut); font-style: italic; }
-.jk { color: var(--blue); font-weight: 500; }
-.jg { color: var(--green); }
-.jr { color: var(--red); }
+.worm figcaption { grid-area: cap; padding: 13px 16px 15px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+.worm figcaption b { color: var(--ink-2); font-weight: 600; }
 
-.proc-fams { margin-top: 22px; border-top: 1px solid var(--edge); }
-.proc-fam {
-  display: grid; grid-template-columns: 128px 1fr; gap: 14px;
-  padding: 10px 0; border-bottom: 1px solid var(--edge);
-  font-family: var(--mono); font-size: 0.8rem;
-}
-.proc-fam b { color: var(--ink); font-weight: 600; letter-spacing: 0.06em; }
-.proc-fam span { color: var(--mut); line-height: 1.8; }
-@media (max-width: 560px) { .proc-fam { grid-template-columns: 1fr; gap: 2px; } }
+/* WormWire rail: dark like the code panels in both themes */
+.rail { grid-area: rail; contain: size; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--code-bg); color: var(--c-base); font: 400 12px/1.45 var(--mono); }
+.rail-head { display: flex; align-items: baseline; gap: 10px; padding: 13px 16px 11px; border-bottom: 1px solid var(--code-line); background: var(--code-head); }
+.rail-head b { color: var(--c-kw); font-weight: 600; font-size: 13px; }
+.rail-head span { color: var(--code-muted); font-size: 11.5px; }
+.rail-head .fmt { margin-left: auto; }
+.tape { list-style: none; margin: 0; padding: 4px 0; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.tape.more { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 56px); mask-image: linear-gradient(to bottom, transparent, #000 56px); }
+html:not(.js) .tape { -webkit-mask-image: linear-gradient(to top, transparent, #000 56px); mask-image: linear-gradient(to top, transparent, #000 56px); }
+.fr { padding: 7px 16px 8px 14px; border-left: 2px solid transparent; transition: opacity .4s var(--ease); }
+.fr.old { opacity: .42; }
+.fr + .fr { border-top: 1px solid color-mix(in srgb, var(--code-line) 70%, transparent); }
+.fr-top { display: flex; align-items: baseline; gap: 8px; }
+.fr-dir { width: 14px; flex: none; text-align: center; color: var(--code-muted); }
+.fr-name { font-weight: 600; letter-spacing: .03em; }
+.fr-size { margin-left: auto; color: var(--code-muted); font-size: 11px; white-space: nowrap; }
+.fr-hex { display: block; margin: 3px 0 0 22px; padding: 0; border: 0; border-radius: 0; background: none; color: var(--c-base); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fr-hex b { color: var(--c-kw); font-weight: 600; }
+.fr-hex i { font-style: normal; color: var(--c-fn); }
+.fr-note { display: block; margin: 1px 0 0 22px; color: var(--code-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fr-out .fr-dir { color: var(--c-kw); }
+.fr-in .fr-dir { color: var(--c-str); }
+.fr-push { border-left-color: color-mix(in srgb, var(--c-fn) 65%, transparent); }
+.fr-push .fr-dir, .fr-push .fr-name { color: var(--c-fn); }
+.fr-err .fr-dir, .fr-err .fr-name { color: var(--c-err); }
+.fr-none .fr-name { color: var(--c-err); font-weight: 500; font-style: italic; }
+.fr-none .fr-note { white-space: normal; }
 
-/* ---------- capability report (opcode cards) ---------- */
-.cards {
-  margin-top: 50px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-}
-.fcard {
-  background: var(--form);
-  border: 1px solid var(--edge);
-  border-top: 3px solid var(--ink);
-  padding: 22px 22px 24px;
-}
-.opcode {
-  display: inline-block;
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--ink);
-  background: var(--bar);
-  border: 1px solid var(--chipbd);
-  padding: 3px 8px;
-  margin-bottom: 14px;
-}
-.fcard h3 {
-  font-family: var(--sans); font-weight: 600;
-  font-size: 1.07rem; letter-spacing: -0.005em;
-  margin: 0 0 9px; line-height: 1.3;
-}
-.fcard p { margin: 0; color: var(--soft); font-size: 0.92rem; }
-.fcard p code { font-size: 0.86em; background: var(--paper); }
-@media (max-width: 960px) { .cards { grid-template-columns: repeat(2, minmax(0,1fr)); } }
-@media (max-width: 620px) { .cards { grid-template-columns: minmax(0,1fr); } }
+.subs { padding: 11px 16px 12px; border-top: 1px solid var(--code-line); }
+.subs-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; color: var(--code-muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.subs-head b { color: var(--c-fn); font-weight: 600; font-size: 12px; letter-spacing: .02em; }
+.subs ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.subs li { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--code-line); background: var(--code-head); }
+.subs li::before { content: ""; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--c-fn); }
+.subs code { min-width: 0; padding: 0; border: 0; background: none; color: var(--c-base); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+.subs .n { margin-left: auto; color: var(--c-fn); font-variant-numeric: tabular-nums; }
+.subs li.miss { opacity: .5; }
+.subs li.miss::before { background: var(--code-muted); }
+.subs li.miss .n { color: var(--code-muted); }
+.rail-note { margin: 0; padding: 10px 16px 13px; border-top: 1px solid var(--code-line); color: var(--code-muted); font: 400 12px/1.5 var(--sans); }
+.rail-note code { color: var(--c-base); background: var(--code-head); border-color: var(--code-line); }
 
-/* ---------- vector search ---------- */
+@media (prefers-reduced-motion: no-preference) {
+  .worm.live .led { animation: led 2.4s ease-in-out infinite; }
+  .fr.in { animation: tape-in .42s var(--ease) backwards; }
+  .subs li.hit { animation: hit .8s ease-out; }
+}
+@keyframes led { 50% { box-shadow: 0 0 0 5px var(--ok-soft), 0 0 4px var(--ok); } }
+@keyframes tape-in { from { opacity: 0; transform: translateX(12px); } }
+@keyframes hit { from { border-color: var(--c-fn); background: color-mix(in srgb, var(--c-fn) 22%, var(--code-head)); box-shadow: 0 0 16px -2px color-mix(in srgb, var(--c-fn) 60%, transparent); } }
 
-.dispatch { margin: 24px 0 0; padding: 0; list-style: none; counter-reset: d; }
-.dispatch li {
-  counter-increment: d;
-  position: relative;
-  padding: 13px 0 13px 46px;
-  border-top: 1px solid var(--edge);
+/* ---------- wormwire band ---------- */
+.anatomy {
+  margin: 0; border-radius: var(--radius); overflow: hidden;
+  background: var(--code-bg); border: 1px solid var(--code-line); box-shadow: var(--shadow);
 }
-.dispatch li:last-child { border-bottom: 1px solid var(--edge); }
-.dispatch li::before {
-  content: "0" counter(d);
-  position: absolute; left: 0; top: 16px;
-  font-family: var(--mono); font-size: 0.78rem; font-weight: 600;
-  color: var(--red);
+.anatomy-bytes {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 22px 8px;
+  padding: 34px 30px 30px; font-family: var(--mono);
 }
-.dispatch b { display: block; color: var(--ink); font-weight: 600; margin-bottom: 1px; }
-.dispatch span { color: var(--soft); font-size: 0.92rem; }
-.dispatch span code { font-size: 0.88em; background: var(--form); }
+.grp { --g: var(--c-base); display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
+.g-code { --g: var(--c-kw); }
+.g-len { --g: var(--c-fn); }
+.g-meta { --g: var(--c-com); }
+.g-chan { --g: var(--c-str); }
+.g-msg { --g: var(--c-base); }
+.bx {
+  font: 500 clamp(14px, 1.45vw, 19px)/1.35 var(--mono); letter-spacing: .02em; color: var(--g);
+  padding: 9px 12px; border-radius: 8px;
+  background: color-mix(in srgb, var(--g) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--g) 32%, transparent);
+}
+.g-msg .bx { border-style: dashed; }
+.anatomy-bytes .sum { margin-left: auto; align-self: center; font: 500 13px/1.5 var(--mono); color: var(--code-muted); }
+.anatomy-bytes .sum b { color: var(--c-base); font-weight: 600; }
+.lab {
+  position: relative; padding: 9px 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font: 500 11.5px/1.3 var(--mono); color: var(--code-muted);
+  border-top: 1px solid color-mix(in srgb, var(--g) 55%, transparent);
+}
+.lab b { color: var(--g); font-weight: 600; letter-spacing: .1em; text-transform: uppercase; margin-right: 6px; }
+.anatomy figcaption {
+  padding: 15px 30px 17px; border-top: 1px solid var(--code-line); background: var(--code-head);
+  color: var(--code-muted); font-size: 14px; line-height: 1.55;
+}
+.anatomy figcaption code { background: none; border: 0; padding: 0; color: var(--c-str); font-size: .92em; }
+.anatomy figcaption a { color: var(--c-fn); }
+@media (prefers-reduced-motion: no-preference) {
+  .wireband.on .bx { animation: parse 7s var(--ease) infinite; }
+  .wireband.on .grp:nth-child(2) .bx { animation-delay: .35s; }
+  .wireband.on .grp:nth-child(3) .bx { animation-delay: .7s; }
+  .wireband.on .grp:nth-child(4) .bx { animation-delay: 1.05s; }
+  .wireband.on .grp:nth-child(5) .bx { animation-delay: 1.4s; }
+  .wireband.on .grp:nth-child(6) .bx { animation-delay: 1.75s; }
+}
+@keyframes parse {
+  0%, 14%, 100% { box-shadow: none; }
+  4% { box-shadow: 0 0 0 1px var(--g), 0 0 22px -4px var(--g); background: color-mix(in srgb, var(--g) 20%, transparent); }
+}
+.wb-facts { list-style: none; margin: 44px 0 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+.wb-facts li { padding: 26px 24px 0; border-left: 1px solid var(--line); }
+.wb-facts li:first-child { border-left: 0; padding-left: 0; }
+.wb-facts b { display: block; font: 600 26px/1.1 var(--mono); letter-spacing: -.02em; color: var(--ink); }
+.wb-facts span { display: block; margin-top: 10px; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+.wb-facts code { font-size: .86em; }
 
+/* ---------- feature ledger ---------- */
+.ledger { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-2); }
+.ledger li {
+  display: grid; grid-template-columns: 52px minmax(0, 14rem) minmax(0, 1fr) minmax(0, 13.5rem);
+  gap: 28px; align-items: baseline; padding: 26px 0; border-bottom: 1px solid var(--line);
+}
+.ledger .no { font: 500 13px/1 var(--mono); letter-spacing: .08em; color: var(--muted); transition: color .2s; }
+.ledger h3 { font-size: 19px; margin: 0; transition: color .2s; }
+.ledger p { margin: 0; color: var(--muted); font-size: 15.5px; }
+.ledger .t { justify-self: end; text-align: right; font: 500 12.5px/1.45 var(--mono); color: var(--ink-2); }
+.ledger .t .lnx { color: var(--muted); }
+.ledger li:hover .no, .ledger li:hover h3 { color: var(--seal-ink); }
 
+/* ---------- audience sections ---------- */
+.two { display: grid; grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr); gap: 56px; align-items: start; }
+.two.flip { grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); }
+.checks { list-style: none; padding: 0; margin: 30px 0 0; display: grid; gap: 20px; }
+.checks li { display: grid; grid-template-columns: 24px 1fr; gap: 14px; }
+.checks li > svg { width: 22px; height: 22px; color: var(--ok); margin-top: 2px; }
+.checks b { display: block; font-weight: 600; color: var(--ink); margin-bottom: 3px; }
+.checks span { color: var(--muted); font-size: 15.5px; }
+.checks a { color: var(--ink-2); }
 
-/* ---------- code forms ---------- */
-.code {
-  margin: 0;
-  position: relative;
-  background: var(--form);
-  border: 1px solid var(--edge);
-  box-shadow: 5px 5px 0 var(--shadow);
-  overflow-x: auto;
-}
-.code pre {
-  margin: 0; padding: 50px 20px 20px;
-  white-space: pre-wrap; overflow-wrap: anywhere;
-  font-size: 0.82rem; line-height: 1.8;
-  color: var(--ink);
-}
-.code .c { color: var(--mut); font-style: italic; }
-.code .g { color: var(--green); }
-.code .r { color: var(--red); }
-.copy-btn {
-  position: absolute; top: 8px; right: 8px;
-  background: var(--paper);
-  border: 1px solid var(--edge);
-  color: var(--soft);
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 500;
-  padding: 4px 9px; cursor: pointer;
-}
-.copy-btn:hover { color: var(--red); border-color: var(--red); }
+.uses { margin-top: 40px; }
+.uses h3 { font: 500 12.5px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 14px; }
+.uses ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.uses li { padding: 12px 14px; border-radius: 11px; border: 1px solid var(--line); background: var(--surface); }
+.uses li b { display: block; font-weight: 600; font-size: 15px; }
+.uses li code { font-size: 12px; margin-right: 3px; }
+.uses li .procs { display: block; margin-top: 6px; line-height: 1.9; }
 
-/* ---------- cluster ---------- */
-.mesh-list { margin: 26px 0 0; padding: 0; list-style: none; }
-.mesh-list li { position: relative; padding: 10px 0 10px 26px; color: var(--soft); font-size: 0.95rem; }
-.mesh-list li::before {
-  content: "▸"; position: absolute; left: 0; top: 10px;
-  color: var(--red); font-family: var(--mono); font-size: 0.85rem;
+/* ---------- code panels and tabs ---------- */
+.code-tabs { border-radius: 16px; border: 1px solid var(--code-line); background: var(--code-bg); box-shadow: var(--shadow); overflow: hidden; color: var(--c-base); }
+.two .code-tabs { position: sticky; top: 88px; }
+.tablist { display: flex; gap: 2px; padding: 8px 8px 0; background: var(--code-head); border-bottom: 1px solid var(--code-line); overflow-x: auto; scrollbar-width: none; }
+.tablist::-webkit-scrollbar { display: none; }
+html:not(.js) .tablist { display: none; }
+.tab {
+  flex: none; padding: 10px 14px 11px; border: 0; border-radius: 9px 9px 0 0; background: transparent; cursor: pointer;
+  font: 500 13.5px/1 var(--mono); color: var(--code-muted); position: relative;
 }
-.mesh-list b { color: var(--ink); font-weight: 600; }
-.mesh-list code { font-size: 0.88em; }
+.tab:hover { color: var(--c-base); }
+.tab[aria-selected="true"] { color: #FFF; background: var(--code-bg); }
+.tab[aria-selected="true"]::after { content: ""; position: absolute; left: 12px; right: 12px; top: 0; height: 2px; border-radius: 2px; background: #F0B429; }
+.tab:focus-visible { outline-offset: -3px; }
+.panel + .panel { border-top: 1px solid var(--code-line); }
+.js .panel + .panel { border-top: 0; }
+.panel-head {
+  display: flex; align-items: center; gap: 10px; padding: 12px 14px 0 18px;
+  font: 400 12.5px/1.2 var(--mono); color: var(--code-muted);
+}
+.panel-head .file { display: inline-flex; align-items: center; gap: 7px; }
+.panel-head .file::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #2C3343; box-shadow: 14px 0 0 #2C3343, 28px 0 0 #2C3343; margin-right: 32px; }
+.panel-title { color: var(--c-base); font-weight: 500; }
+.js .panel-title { display: none; }
+.copy {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid #2A3142; background: #141925;
+  font: 500 12px/1 var(--mono); color: var(--c-base); cursor: pointer;
+}
+.copy:hover { border-color: #3A4357; color: #FFF; }
+.copy svg { width: 13px; height: 13px; }
+html:not(.js) .copy { display: none; }
+pre {
+  margin: 0; padding: 16px 18px 20px; overflow-x: auto;
+  font: 400 13.5px/1.7 var(--mono); color: var(--c-base); tab-size: 4;
+}
+pre code { font: inherit; }
+.k { color: var(--c-kw); }
+.s { color: var(--c-str); }
+.f { color: var(--c-fn); }
+.n { color: var(--c-num); }
+.c { color: var(--c-com); font-style: italic; }
+.e { color: var(--c-err); }
+.panel-note { margin: 0; padding: 12px 18px 16px; border-top: 1px dashed var(--code-line); font-size: 13.5px; line-height: 1.55; color: var(--code-muted); }
+.panel-note code { background: #141925; border-color: #232A3A; color: var(--c-base); }
+.panel-note a { color: var(--c-base); }
 
-/* ---------- install ---------- */
-.qs-grid {
-  margin-top: 46px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 20px;
+/* ---------- proofs flow ---------- */
+.flow { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; counter-reset: step; }
+.flow li {
+  position: relative; padding: 22px 18px 20px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line); counter-increment: step;
 }
-.qs-pane h3 {
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 600;
-  letter-spacing: 0.12em; text-transform: uppercase;
-  color: var(--ink); margin: 0 0 12px;
+.flow li::before {
+  content: "0" counter(step); display: block; margin-bottom: 14px;
+  font: 600 12.5px/1 var(--mono); color: var(--seal-ink); letter-spacing: .08em;
 }
-.qs-note { margin: 14px 0 0; font-size: 0.85rem; color: var(--mut); }
-.qs-note b { color: var(--soft); font-weight: 500; }
-.qs-ctas { margin-top: 44px; display: flex; gap: 16px; flex-wrap: wrap; }
-@media (max-width: 860px) { .qs-grid { grid-template-columns: minmax(0, 1fr); } }
+.flow li:not(:last-child)::after {
+  content: ""; position: absolute; top: 28px; right: -14px; width: 14px; height: 2px;
+  background: repeating-linear-gradient(90deg, var(--seal-line) 0 4px, transparent 4px 7px);
+}
+.flow h3 { font-size: 17px; margin-bottom: 8px; }
+.flow p { color: var(--muted); font-size: 14.5px; margin-bottom: 14px; }
+.flow code { font-size: 11.5px; white-space: normal; word-break: break-word; }
+.aside-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+.aside {
+  padding: 18px 20px; border-radius: var(--radius); border: 1px dashed var(--line-2); color: var(--muted); font-size: 15px;
+}
+.aside b { color: var(--ink); font-weight: 600; }
+.aside p { margin: 0; }
 
-/* ---------- end of job (footer) ---------- */
-footer { padding: 26px 0 60px; }
-.eoj {
-  font-family: var(--dot);
-  font-size: clamp(1.7rem, 4.6vw, 3rem);
-  letter-spacing: 0.02em;
-  margin: 20px 0 8px;
+/* ---------- figure panels (vectors, cluster) ---------- */
+.fig {
+  margin: 0; padding: 18px; border-radius: 18px; border: 1px solid var(--line-2);
+  background: var(--surface); box-shadow: var(--shadow);
 }
-.eoj-stars { font-family: var(--mono); font-size: 0.8rem; color: var(--mut); letter-spacing: 0.5em; margin: 0 0 48px; }
-.foot-grid {
-  display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr;
-  gap: 44px;
-}
-.foot-tag { margin: 0; color: var(--soft); font-size: 0.92rem; max-width: 26rem; }
-.foot-h {
-  font-family: var(--mono); font-size: 0.75rem; font-weight: 600;
-  letter-spacing: 0.14em; text-transform: uppercase;
-  color: var(--mut); margin: 0 0 14px;
-}
-.ports { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 0.76rem; }
-.ports td { padding: 6px 0; color: var(--soft); border-bottom: 1px solid var(--edge); }
-.ports td:first-child { color: var(--ink); font-weight: 600; width: 64px; }
-.ports td:last-child { text-align: right; color: var(--mut); }
-.foot-links { list-style: none; margin: 0; padding: 0; }
-.foot-links li { margin-bottom: 9px; }
-.foot-links a { font-family: var(--mono); font-size: 0.8rem; color: var(--soft); }
-.foot-end {
-  margin-top: 52px; padding-top: 20px;
-  border-top: 2px dashed var(--hard);
-  display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap;
-  font-family: var(--mono); font-size: 0.75rem; color: var(--mut);
-  letter-spacing: 0.02em;
-}
-@media (max-width: 860px) { .foot-grid { grid-template-columns: 1fr; gap: 34px; } }
+.fig svg { width: 100%; height: auto; }
+.fig figcaption { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 12px; font-size: 13px; color: var(--muted); }
+.fig figcaption .lg { display: inline-flex; align-items: center; gap: 7px; font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+.fig figcaption .lg i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.fig figcaption .note { margin-left: auto; }
 
-/* ---------- reveal ---------- */
-.reveal { opacity: 1; }
+.v-panel { fill: var(--bg-2); stroke: var(--line); }
+.v-rule { stroke: var(--line); stroke-width: 1; }
+.v-node { fill: var(--surface); stroke: var(--line-2); stroke-width: 1.2; }
+.v-node.data { stroke: var(--info); }
+.v-node.index { stroke: var(--violet); }
+.v-node.query { stroke: var(--seal-line); }
+.v-route { fill: var(--surface-2); stroke: var(--line); }
+.v-arrow { fill: none; stroke: var(--line-2); stroke-width: 1.6; marker-end: url(#v-arrow); }
+.v-arrowhead { fill: var(--muted); }
+.v-flow { stroke-dasharray: 3 6; }
+.v-label { font: 500 10px var(--mono); letter-spacing: .1em; fill: var(--muted); }
+.v-code { font: 500 12px var(--mono); fill: var(--ink); }
+.v-detail { font: 400 10.5px var(--mono); fill: var(--muted); }
+.v-accent { fill: var(--seal-ink); }
+.v-data { fill: var(--info); }
+.v-index { fill: var(--violet); }
+.v-rank { fill: var(--ok); }
+@media (prefers-reduced-motion: no-preference) {
+  .v-flow { animation: vector-flow 1.2s linear infinite; }
+}
+@keyframes vector-flow { to { stroke-dashoffset: -18; } }
+
+.vector-steps { list-style: none; margin: 30px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.vector-steps li { display: grid; grid-template-columns: 34px 1fr; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.vector-steps .no { padding-top: 3px; font: 500 12px/1 var(--mono); color: var(--seal-ink); }
+.vector-steps b { display: block; margin-bottom: 3px; color: var(--ink); font-size: 15px; }
+.vector-steps li > span:last-child { color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+.vector-opts { display: grid; gap: 12px; margin-top: 20px; }
+.vector-opts > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px; }
+.vector-opts dt { flex: 0 0 78px; color: var(--muted); font: 500 11px/1.5 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.vector-opts dd { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.vector-opts code { font-size: 11.5px; }
+.vector-foot { margin: 20px 0 0; color: var(--muted); font-size: 13.5px; }
+.vector-foot a { color: var(--ink-2); }
+
+.t-org { fill: color-mix(in srgb, var(--bg-2) 70%, transparent); stroke: var(--line-2); stroke-width: 1.2; stroke-dasharray: 5 6; }
+.t-org-l { font: 600 12px var(--mono); letter-spacing: .12em; fill: var(--muted); text-transform: uppercase; }
+.t-node { fill: var(--surface-2); stroke: var(--line-2); stroke-width: 1.2; }
+.t-node-b { stroke: var(--seal-line); }
+.t-name { font: 600 14px var(--mono); fill: var(--ink); }
+.t-meta { font: 400 11.5px var(--mono); fill: var(--muted); }
+.t-dot { fill: var(--ok); }
+.t-edge { fill: none; stroke: var(--line-2); stroke-width: 2; }
+.t-flow { fill: none; stroke: var(--info); stroke-width: 2; stroke-dasharray: 3 9; stroke-linecap: round; }
+.t-flow.g { stroke: var(--seal); }
+.t-lock { fill: var(--surface); stroke: var(--seal-line); stroke-width: 1.2; }
+.t-lock-i { fill: none; stroke: var(--seal-ink); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.t-elabel { font: 500 11.5px var(--mono); fill: var(--ink-2); }
+@media (prefers-reduced-motion: no-preference) {
+  .t-flow { animation: dash 1.6s linear infinite; }
+  .t-flow.rev { animation-direction: reverse; }
+}
+@keyframes dash { to { stroke-dashoffset: -24; } }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.chips span { font: 500 12.5px/1 var(--mono); padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line-2); color: var(--ink-2); background: var(--surface); }
+.spec { display: grid; gap: 16px; margin-top: 30px; }
+.spec > div { display: grid; grid-template-columns: 110px 1fr; gap: 16px; align-items: start; padding-top: 16px; border-top: 1px solid var(--line); }
+.spec dt { font: 500 12.5px/1.6 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); padding-top: 4px; }
+.spec dd { margin: 0; color: var(--ink-2); font-size: 15.5px; }
+.spec dd .chips { margin-top: 0; }
+
+.caveats { margin-top: 26px; padding: 18px 20px; border-radius: var(--radius); background: var(--seal-soft); border: 1px solid var(--seal-line); font-size: 15px; color: var(--ink-2); }
+.caveats b { color: var(--ink); }
+.caveats ul { margin: 8px 0 0; padding-left: 18px; }
+.caveats li { margin: 4px 0; }
+
+/* ---------- platforms table ---------- */
+.table-wrap { border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; background: var(--surface); }
+table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 640px; }
+th, td { text-align: left; padding: 15px 20px; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { font: 500 12px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); background: var(--surface-2); }
+tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
+tbody th { font: 600 14.5px/1.4 var(--mono); color: var(--ink); white-space: nowrap; }
+td { color: var(--ink-2); }
+.yes { color: var(--ok); font-weight: 500; }
+.no { color: var(--muted); }
+.build-opts { margin-top: 18px; color: var(--muted); font-size: 15px; }
+
+/* ---------- quick start ---------- */
+.reqs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 22px; color: var(--muted); font-size: 15px; }
+.steps { display: grid; gap: 18px; counter-reset: qs; }
+.step { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 32px; padding: 26px; border-radius: 18px; border: 1px solid var(--line); background: var(--surface); counter-increment: qs; }
+.step-copy h3 { font-size: 21px; margin-bottom: 10px; display: flex; align-items: center; gap: 12px; }
+.step-copy h3::before {
+  content: counter(qs); width: 30px; height: 30px; flex: none; display: grid; place-items: center; border-radius: 9px;
+  font: 600 14px/1 var(--mono); color: #12151C; background: var(--seal);
+}
+.step-copy p { color: var(--muted); font-size: 15.5px; }
+.step-copy p:last-child { margin-bottom: 0; }
+.step .code-tabs { box-shadow: none; }
+.out { margin: 0; padding: 12px 18px 16px; border-top: 1px dashed var(--code-line); font: 400 13px/1.7 var(--mono); color: var(--code-muted); }
+.out span { display: block; }
+.out .o-ok { color: var(--c-str); }
+.out .o-err { color: var(--c-err); }
+.next { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+.next a { display: block; padding: 18px 20px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); text-decoration: none; transition: border-color .2s; }
+.next a:hover { border-color: var(--seal-line); }
+.next b { display: block; font-weight: 600; margin-bottom: 4px; }
+.next b::after { content: " →"; color: var(--seal-ink); }
+.next span { color: var(--muted); font-size: 14.5px; }
+
+/* ---------- boundaries ---------- */
+.bounds { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 40px; padding: 34px; border-radius: 20px; border: 1px solid var(--line-2); background: var(--surface); }
+.bounds h2 { font-size: clamp(26px, 3vw, 34px); }
+.bounds .lede { font-size: 16.5px; }
+.bounds ul { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.bounds li { padding: 16px 18px; border-radius: 12px; background: var(--bg-2); border: 1px solid var(--line); color: var(--muted); font-size: 14.5px; }
+.bounds li b { display: block; color: var(--ink); font-weight: 600; font-size: 15.5px; margin-bottom: 4px; }
+.bounds .links-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+
+/* ---------- footer ---------- */
+.foot { border-top: 1px solid var(--line); padding: 64px 0 40px; background: var(--bg-2); }
+.foot-grid { display: grid; grid-template-columns: 1.3fr repeat(3, minmax(0, 1fr)) 1.2fr; gap: 32px; }
+.foot h4 { font: 500 12px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 16px; }
+.foot ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; }
+.foot a { color: var(--ink-2); text-decoration: none; font-size: 15px; }
+.foot a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.foot .about p { color: var(--muted); font-size: 15px; margin-top: 14px; max-width: 28ch; }
+.ports { width: 100%; min-width: 0; font-size: 13.5px; }
+.ports td { padding: 5px 0; border: 0; color: var(--ink-2); }
+.ports td:first-child { font: 500 13px var(--mono); color: var(--ink); padding-right: 14px; width: 1%; white-space: nowrap; }
+.legal { margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; color: var(--muted); font-size: 14px; }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1100px) {
+  .flow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .flow li:nth-child(3)::after { display: none; }
+  .foot-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .foot .about { grid-column: 1 / -1; }
+  .worm { grid-template-columns: minmax(0, 1fr); grid-template-areas: "bar" "tank" "console" "out" "rail" "cap"; }
+  .rail { contain: none; border-left: 0; border-top: 1px solid var(--line); }
+  .tape { flex: none; height: 330px; }
+}
+@media (max-width: 980px) {
+  .hero-top, .two, .two.flip, .step, .bounds { grid-template-columns: 1fr; }
+  .hero-top { gap: 22px; }
+  .two { gap: 40px; }
+  .two .code-tabs { position: static; }
+  .wb-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wb-facts li:nth-child(3) { border-left: 0; padding-left: 0; }
+  .wb-facts li:nth-child(n+3) { margin-top: 26px; }
+  .ledger li { grid-template-columns: 44px minmax(0, 1fr); gap: 8px 18px; }
+  .ledger p, .ledger .t { grid-column: 2; }
+  .ledger .t { justify-self: start; text-align: left; margin-top: 4px; }
+  .aside-grid, .next { grid-template-columns: 1fr; }
+  .flip .fig { order: -1; }
+}
+@media (min-width: 721px) and (max-width: 980px) {
+  .hero { padding-top: 48px; }
+  .hero-top { grid-template-columns: minmax(0, 1.25fr) minmax(0, .75fr); gap: 28px 36px; align-items: center; }
+  .hero-heading { grid-column: 1 / -1; }
+  .worm-peek { display: block; }
+}
+@media (max-width: 720px) {
+  body { font-size: 16px; }
+  .section { padding: 76px 0; }
+  .hero { padding: 48px 0 72px; }
+  .uses ul, .bounds ul { grid-template-columns: 1fr; }
+  .flow { grid-template-columns: 1fr; }
+  .flow li::after { display: none; }
+  .wb-facts li { padding: 22px 14px 0; }
+  .wb-facts li:nth-child(odd) { padding-left: 0; }
+  .wb-facts b { font-size: 22px; }
+  .anatomy-bytes { padding: 24px 18px 22px; gap: 18px 6px; }
+  .anatomy figcaption { padding: 13px 18px 15px; }
+  .hero-top { margin-bottom: 32px; }
+  .tank { height: 360px; }
+  .hud { top: 20px; font-size: 10.5px; }
+  .hud-l { left: 22px; }
+  .hud-r { top: auto; bottom: 20px; right: 22px; }
+  .hud-r .rate dd { font-size: 16px; }
+  .worm { border-radius: 16px; }
+  .worm-meta { margin-left: 0; flex-basis: 100%; }
+  .spec > div { grid-template-columns: 1fr; gap: 8px; }
+  .step, .bounds { padding: 20px; }
+  .foot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fig figcaption .note { margin-left: 0; }
+  pre { font-size: 12.5px; }
+  .tab { padding: 10px 11px 11px; font-size: 13px; }
+  table.platforms { min-width: 0; }
+  .platforms thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .platforms tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 16px 18px; border-bottom: 1px solid var(--line); }
+  .platforms tbody tr:last-child { border-bottom: 0; }
+  .platforms th, .platforms td { padding: 0; border: 0; }
+  .platforms tbody th, .platforms td.note { grid-column: 1 / -1; }
+  .platforms td.note { font-size: 14.5px; }
+  .platforms td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 2px; font: 500 11px/1.4 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+}
+@media (max-width: 420px) {
+  .wrap { width: min(100% - 28px, var(--wrap)); }
+  .wb-facts { grid-template-columns: 1fr; }
+  .wb-facts li, .wb-facts li:nth-child(odd) { border-left: 0; padding: 20px 0; margin-top: 0; }
+  .wb-facts li + li { border-top: 1px solid var(--line); }
+  .foot-grid { grid-template-columns: 1fr; }
+  .prompt { display: none; }
+  .acts .lbl { flex-basis: 100%; }
+  .acts .spacer { display: none; }
+}
 </style>
 </head>
-<body>
-<a class="skip-link" href="#top">Skip to content</a>
-<div class="sheet">
+<body id="top">
+<a class="skip" href="#main">Skip to content</a>
 
-<!-- ============ nav ============ -->
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 32 32">
+      <rect x="1" y="1" width="30" height="30" rx="8" fill="#12151C" stroke="rgba(255,255,255,.16)" stroke-width="1"/>
+      <rect x="7" y="8" width="18" height="4" rx="2" fill="#F0B429"/>
+      <rect x="7" y="14.5" width="18" height="4" rx="2" fill="#ECEFF5" fill-opacity=".85"/>
+      <rect x="7" y="21" width="12" height="4" rx="2" fill="#ECEFF5" fill-opacity=".55"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5" stroke-opacity=".35"/><path d="m8 12.5 2.7 2.7L16.2 9.6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7"/><path d="M12 14.5v2.2"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.8 4.8 13.2h6.4L10.6 21.2l8.6-10.6h-6.5L13 2.8Z"/></symbol>
+    <symbol id="i-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 20V4M3.5 7.5 7 4l3.5 3.5M17 4v16M13.5 16.5 17 20l3.5-3.5"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.4-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.6 2.4 1.1 3 .9.1-.7.3-1.1.6-1.4-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.5 9.5 0 0 1 5 0c1.9-1.3 2.8-1 2.8-1 .5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9v2.8c0 .3.2.6.7.5A10 10 0 0 0 12 2.2Z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5V6A2.5 2.5 0 0 0 13 3.5H6A2.5 2.5 0 0 0 3.5 6v7A2.5 2.5 0 0 0 6 15.5h2.5"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6h.01"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  </defs>
+</svg>
+
 <header class="nav">
   <div class="wrap nav-in">
     <a class="brand" href="#top" aria-label="WormDB home">
-      <svg viewBox="0 0 64 64" aria-hidden="true">
-        <rect x="4" y="6" width="56" height="52" fill="#FFFFFF" stroke="#20241C" stroke-width="3"/>
-        <rect x="4" y="16" width="56" height="9" fill="#E9F1E3"/>
-        <rect x="4" y="34" width="56" height="9" fill="#E9F1E3"/>
-        <circle cx="12" cy="11" r="2.4" fill="#20241C"/>
-        <circle cx="12" cy="29" r="2.4" fill="#20241C"/>
-        <circle cx="12" cy="47" r="2.4" fill="#20241C"/>
-        <rect x="20" y="19" width="30" height="3.4" fill="#20241C"/>
-        <rect x="20" y="28" width="22" height="3.4" fill="#20241C"/>
-        <rect x="20" y="37" width="26" height="3.4" fill="#C9372C"/>
-        <rect x="20" y="46" width="18" height="3.4" fill="#20241C"/>
-      </svg>
-      WORMDB
+      <svg aria-hidden="true"><use href="#i-logo"/></svg>
+      <span style="color:inherit">Worm<span>DB</span></span>
     </a>
-    <nav class="nav-links" aria-label="Sections">
-      <a href="#capabilities">FEATURES</a>
-      <a href="#benchmarks">VECTORS</a>
-      <a href="#cluster">CLUSTER</a>
-      <a href="#install">QUICK START</a>
-      <a href="https://meshrooms.wormdb.dev/">MESHROOMS</a>
+    <nav class="links" aria-label="Primary">
+      <a href="#wormwire">WormWire</a>
+      <a href="#features">Features</a>
+      <a href="#use">Use it</a>
+      <a href="#build">Build on it</a>
+      <a href="#proofs">Proofs</a>
+      <a href="#vectors">Vectors</a>
+      <a href="#cluster">Cluster</a>
+      <a href="#start">Quick start</a>
+      <a class="ext" href="https://meshrooms.wormdb.dev/">Meshrooms</a>
     </nav>
-    <button class="nav-mode" id="modeToggle" aria-label="Switch between paper and microfiche view"><span class="mode-prefix">VIEW: </span><b id="modeLabel">PAPER</b></button>
-    <a class="nav-gh" href="https://github.com/igorls/wormdb">
-      <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-      GITHUB
-    </a>
+    <div class="nav-actions">
+      <button class="icon-btn theme-toggle" id="themeToggle" type="button" aria-label="Switch to light theme">
+        <svg class="i-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="i-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="btn btn-sm" href="https://github.com/igorls/wormdb">
+        <svg aria-hidden="true"><use href="#i-github"/></svg><span class="gh-label">GitHub</span><span class="sr-only"> repository</span>
+      </a>
+      <details class="menu" id="menu">
+        <summary class="icon-btn" aria-label="Menu"><svg aria-hidden="true"><use href="#i-menu"/></svg></summary>
+        <nav class="menu-panel" aria-label="Sections">
+          <a href="#wormwire">WormWire</a>
+          <a href="#features">Features</a>
+          <a href="#use">Use it</a>
+          <a href="#build">Build on it</a>
+          <a href="#proofs">Proofs</a>
+          <a href="#vectors">Vectors</a>
+          <a href="#cluster">Cluster</a>
+          <a href="#start">Quick start</a>
+          <a class="ext" href="https://meshrooms.wormdb.dev/">Meshrooms</a>
+        </nav>
+      </details>
+    </div>
   </div>
 </header>
 
-<main id="top" tabindex="-1">
+<main id="main">
 
-<!-- ============ page 001: system log (hero) ============ -->
-<section class="hero">
+<!-- ================= hero ================= -->
+<section class="hero" aria-labelledby="hero-title">
   <div class="wrap">
-    <p class="tof">
-      <span><span class="mode-paper">TOP OF FORM</span><span class="mode-fiche">FICHE ARCHIVE COPY</span></span><span class="fill"></span>
-      <span>0x57 0x57 HANDSHAKE <b>OK</b></span><span class="fill"></span>
-      <span>PAGE 001 · SYSTEM LOG</span>
-    </p>
-
-    <div class="hero-in">
+    <div class="hero-top">
+      <div class="hero-heading">
+        <p class="eyebrow"><b>MIT</b> Open source · written in Zig 0.17</p>
+        <h1 id="hero-title">The key-value engine that <em>keeps its receipts.</em></h1>
+      </div>
       <div>
-        <h1>WRITE ONCE.<span class="l2">READ MANY.</span></h1>
-        <p class="hero-sub">
-          An <strong>open-source key-value store and embeddable engine in Zig</strong>.
-          Keep selected records write-once, run compiled procedures next to your data,
-          and search vectors in the same store. Start with a local server and a Bun client.
+        <p class="sub">Write-once records, hash-chained logs, real-time pub/sub, and vector search in one Zig engine that speaks WormWire, a compact binary protocol. Run it as a server, replicate it across a Linux mesh, or embed it in Zig, C, Swift, Kotlin, or WebAssembly.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="#start">Quick start <svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+          <a class="btn" href="https://github.com/igorls/wormdb"><svg aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
+        </div>
+        <p class="status-note">
+          <svg aria-hidden="true"><use href="#i-info"/></svg>
+          <span>Under active development. Start on localhost and read the <a href="#boundaries">current boundaries</a> and <a href="https://github.com/igorls/wormdb/blob/main/SECURITY.md">SECURITY.md</a> before you trust it with important data.</span>
         </p>
-        <div class="cta-row">
-          <a class="btn btn-solid" href="#install">GET STARTED</a>
-          <a class="btn btn-ghost" href="https://github.com/igorls/wormdb">
-            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-            VIEW SOURCE
-          </a>
-        </div>
-        <p class="hero-meta"><b>MIT LICENSED</b> · ZIG 0.16.0 · <b>LINUX</b> + <b>WINDOWS</b> · BUN &amp; BROWSER CLIENTS</p>
-        <p class="hero-status">Under active development. <a href="https://github.com/igorls/wormdb/blob/main/SECURITY.md">Read the deployment notes</a> before running beyond localhost.</p>
       </div>
-
-      <div class="printer" id="printer">
-        <div class="printer-bar">
-          <span>AUDIT LOG</span>
-          <span class="lite">ILLUSTRATIVE SESSION</span>
-          <button class="printer-replay" id="replay" aria-label="Reprint the demo">⟳ REPRINT</button>
-        </div>
-        <div class="printer-body" id="printerBody" aria-live="off">
-          <p class="p-line p-cmd">SET audit:001 ready WORM</p>
-          <p class="p-line p-ok">OK</p>
-          <p class="p-line p-cmd">GET audit:001</p>
-          <p class="p-line p-val">ready</p>
-          <p class="p-line p-cmd">SET audit:001 changed</p>
-          <p class="p-line p-err">ERR WORM violation: key is immutable</p>
-          <p class="p-line p-cmd">DEL audit:001</p>
-          <p class="p-line p-err">ERR WORM violation: key is immutable</p>
-          <p class="p-line p-note">-- 4 statements · 0 rewrites --</p>
-        </div>
-      </div>
+      <a class="worm-peek" id="worm-peek" href="#worm">
+        <span class="peek-kicker"><span class="peek-dot" aria-hidden="true"></span>In-browser engine</span>
+        <span class="peek-window" aria-hidden="true">
+          <svg class="peek-poster" viewBox="0 0 32 32"><use href="#i-logo"/></svg>
+          <canvas id="worm-peek-canvas"></canvas>
+        </span>
+        <span class="peek-link">Meet the worm <svg aria-hidden="true"><use href="#i-arrow"/></svg></span>
+        <span class="peek-note"><span class="jsonly">One live engine. Full controls below.</span><span class="nojs">JavaScript runs the interactive demo.</span></span>
+      </a>
     </div>
-  </div>
-</section>
 
-<!-- ============ page 002: job control (procedures) ============ -->
-<hr class="tear" />
-<section class="pg" id="procedures">
-  <div class="wrap">
-    <p class="pghead"><span class="no">PAGE 002</span><span class="fill"></span><span>JOB CONTROL — EXEC</span><span class="fill"></span><span>CONT'D FROM 001</span></p>
-
-    <div class="split">
-      <div class="split-copy">
-        <h2>Bring your logic <span class="rd">to</span> the data.</h2>
-        <p>
-          Stored procedures in WormDB are <strong>native Zig functions compiled into the server
-          binary</strong>. Call them with one <code>EXEC</code> request over WormWire.
-          Handlers can work with keys, publish events, and query vectors without a series of
-          application-to-database round trips.
-        </p>
-        <p>
-          Built-in handlers cover counters, audit proofs, agent memory, coordination, and
-          vector search. Extend the registry or register procedures from an external domain
-          package when embedding the engine.
-        </p>
-        <p>
-          <strong>Locking and durability are explicit.</strong> Some helpers write only to memory
-          until the next snapshot; durable helpers have different locking behavior. Choose the
-          right contract for each handler. <a href="https://github.com/igorls/wormdb/blob/main/docs/architecture/procedures.md">Read the procedure guide</a>.
-        </p>
+    <figure class="worm" id="worm" aria-labelledby="worm-cap">
+      <div class="worm-bar">
+        <span class="led" aria-hidden="true"></span>
+        <span class="worm-title"><b>WormDB engine</b> · wasm32 · <span class="jsonly">running in this tab</span><span class="nojs">still picture</span></span>
+        <span class="worm-meta" data-w="meta">wormdb_ffi.wasm</span>
       </div>
-
-      <div>
-        <div class="jobcard">
-          <div class="jobcard-hd">COMPILED HANDLERS <span class="lite">· ONE EXEC REQUEST</span></div>
-          <pre><span class="jc"># inspect stored keys and namespace state</span>
-<span class="jk">EXEC scan audit:</span>
-<span class="jk">EXEC vstats vec:articles:</span>
-
-<span class="jc"># rebuild a derived vector index from its keys</span>
-<span class="jk">EXEC vreindex vec:articles:</span></pre>
-        </div>
-
-
-        <div class="proc-fams">
-          <div class="proc-fam"><b>KEYS + COUNTERS</b><span>kv_put · kv_get · kv_stats · scan · transfer · increment</span></div>
-          <div class="proc-fam"><b>AUDIT PROOF</b><span>append_log_append · verify · mmr_proof · checkpoint · witness ×4 · proof_bundle</span></div>
-          <div class="proc-fam"><b>VECTOR</b><span>vinsert · vsearch · vsearch_cluster · vsim · vstats · vreindex · vrabitq · vdelete</span></div>
-          <div class="proc-fam"><b>AGENT MEMORY</b><span>mem_init · mem_add · mem_query · mem_range · mem_verify · mem_stats</span></div>
-          <div class="proc-fam"><b>COORDINATION</b><span>append_log_claim · claim_status · claim_release · claim_supersede</span></div>
-          <div class="proc-fam"><b>TRUST + AUTH</b><span>trust_grant · trust_revoke · trust_fold · auth_mint_scoped · cluster_presence</span></div>
+      <div class="tank" data-w="tank">
+        <svg class="poster" viewBox="0 0 800 440" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">
+          <line class="lk" x1="345" y1="186.4" x2="390.4" y2="206.6"/>
+          <line class="lk" x1="390.4" y1="206.6" x2="433.2" y2="233.7"/>
+          <line class="lk" x1="433.2" y1="233.7" x2="477.1" y2="260.9"/>
+          <line class="lk" x1="477.1" y1="260.9" x2="525.4" y2="281.5"/>
+          <line class="lk" x1="525.4" y1="281.5" x2="578.4" y2="287.2"/>
+          <line class="lk" x1="578.4" y1="287.2" x2="631.7" y2="276.3"/>
+          <line class="lk" x1="631.7" y1="276.3" x2="688" y2="255.5"/>
+          <g transform="translate(345 186.4)"><rect class="sg" x="-20.1" y="-20.1" width="40.3" height="40.3" rx="10.9" transform="rotate(16.1)"/><text y="1">1</text></g>
+          <g transform="translate(390.4 206.6)"><rect class="sg" x="-20.6" y="-20.6" width="41.2" height="41.2" rx="11.1" transform="rotate(29.8)"/><text y="1">2</text></g>
+          <g transform="translate(433.2 233.7)"><rect class="sg" x="-21.1" y="-21.1" width="42.2" height="42.2" rx="11.4" transform="rotate(33.3)"/><text y="1">3</text></g>
+          <g transform="translate(477.1 260.9)"><rect class="sg" x="-21.6" y="-21.6" width="43.1" height="43.1" rx="11.6" transform="rotate(29)"/><text y="1">4</text></g>
+          <g transform="translate(525.4 281.5)"><rect class="sg" x="-22" y="-22" width="44.1" height="44.1" rx="11.9" transform="rotate(15.8)"/><text y="1">5</text></g>
+          <g transform="translate(578.4 287.2)"><rect class="sg" x="-22.5" y="-22.5" width="45" height="45" rx="12.2" transform="rotate(-3.6)"/><text y="1">6</text></g>
+          <g transform="translate(631.7 276.3)"><rect class="sg" x="-23" y="-23" width="46" height="46" rx="12.4" transform="rotate(-17.6)"/><text y="1">7</text></g>
+          <circle class="rv" cx="367.7" cy="196.5" r="2.6"/>
+          <circle class="rv" cx="411.8" cy="220.2" r="2.6"/>
+          <circle class="rv" cx="455.2" cy="247.3" r="2.6"/>
+          <circle class="rv" cx="501.3" cy="271.2" r="2.6"/>
+          <circle class="rv" cx="551.9" cy="284.4" r="2.6"/>
+          <circle class="rv" cx="605.1" cy="281.7" r="2.6"/>
+          <circle class="rv" cx="659.9" cy="265.9" r="2.6"/>
+          <g transform="translate(688 255.5) rotate(-21)"><rect class="hd" x="-28" y="-28" width="56" height="56" rx="16.8"/><circle class="ey" cx="9.5" cy="-11.2" r="7.6"/><circle class="pu" cx="12.7" cy="-11.2" r="3.8"/><circle class="ey" cx="9.5" cy="11.2" r="7.6"/><circle class="pu" cx="12.7" cy="11.2" r="3.8"/></g>
+        </svg>
+        <canvas data-w="canvas" role="img" aria-label="An append log drawn as a worm. Each segment is a write-once record; the head is the newest."></canvas>
+        <div class="tip" data-w="tip" hidden></div>
+        <dl class="hud hud-l">
+          <div><dt>log</dt><dd>wormdb.dev</dd></div>
+          <div><dt>records</dt><dd data-w="records">0</dd></div>
+          <div><dt>head</dt><dd data-w="head">genesis</dd></div>
+          <div><dt>chain</dt><dd data-w="chain">not checked</dd></div>
+        </dl>
+        <dl class="hud hud-r">
+          <div class="rate"><dt>throughput</dt><dd data-w="rate">—</dd></div>
+          <div><dt>last append</dt><dd data-w="append">—</dd></div>
+          <div><dt>last verify</dt><dd data-w="verify">—</dd></div>
+        </dl>
+      </div>
+      <div class="console">
+        <form class="seal" data-w="form">
+          <label class="prompt" for="worm-input"><b>append_log_append</b> wormdb.dev</label>
+          <input id="worm-input" data-w="input" type="text" maxlength="64" placeholder="hello from your browser" autocomplete="off" spellcheck="false">
+          <button class="btn btn-primary btn-sm" type="submit" disabled>Seal</button>
+        </form>
+        <button class="act act-go" type="button" data-act="stress" disabled><svg aria-hidden="true"><use href="#i-bolt"/></svg><span class="t">Seal 10,000</span></button>
+        <button class="act act-ok" type="button" data-act="verify" disabled><svg aria-hidden="true"><use href="#i-check"/></svg><span class="t">Verify chain</span></button>
+        <div class="acts">
+          <span class="lbl">Try to break it</span>
+          <label class="pick"><span class="sr-only">Record to target</span><select data-w="target" disabled></select></label>
+          <button class="act act-bad" type="button" data-act="rewrite" disabled><svg aria-hidden="true"><use href="#i-lock"/></svg><span class="t">Rewrite</span></button>
+          <button class="act act-bad" type="button" data-act="flip" disabled><svg aria-hidden="true"><use href="#i-flip"/></svg><span class="t">Flip a bit</span></button>
+          <span class="spacer"></span>
+          <button class="act" type="button" data-act="reset" disabled><span class="t">Reset</span></button>
         </div>
       </div>
-    </div>
-  </div>
-</section>
-
-<!-- ============ page 003: capability report ============ -->
-<hr class="tear" />
-<section class="pg" id="capabilities">
-  <div class="wrap">
-    <p class="pghead"><span class="no">PAGE 003</span><span class="fill"></span><span>CAPABILITY REPORT</span><span class="fill"></span><span>[1B OPCODE][4B LENGTH][PAYLOAD]</span></p>
-
-    <h2>Keep records. Run logic. Find context.</h2>
-    <p class="lede">
-      Build around an append-only audit history, an application event stream, or searchable
-      agent memory. The same engine provides the storage and the operations around it.
-    </p>
-
-    <div class="cards">
-      <article class="fcard reveal">
-        <span class="opcode">0x02 · SET</span>
-        <h3>Write-once records</h3>
-        <p>Set a key with the WORM flag and normal SET and DEL commands reject changes to it. Use the append-log procedures for Merkle proofs, signed checkpoints, and witness receipts.</p>
-      </article>
-      <article class="fcard reveal">
-        <span class="opcode">0x57 0x57 · HELLO</span>
-        <h3>A compact binary protocol</h3>
-        <p>WormWire uses a two-byte handshake, an opcode, and length-prefixed payloads. The Bun TCP client and browser WebSocket client handle framing for you; Redis and text clients are not compatible.</p>
-      </article>
-      <article class="fcard reveal">
-        <span class="opcode">0x06 · SUB</span>
-        <h3>Pub/sub that matches prefixes</h3>
-        <p>Subscribe to a channel or prefix and receive matching EVENT frames on the same connection. Use it for application events or to follow vector insert notifications by namespace.</p>
-      </article>
-      <article class="fcard reveal">
-        <span class="opcode">0x05 · CLUSTER</span>
-        <h3>Peer discovery and replication</h3>
-        <p>On Linux, MeshGuard provides peer discovery and failure detection. WormDB replicates committed writes and synchronizes joining peers. Configure trust and transport protection for your network.</p>
-      </article>
-      <article class="fcard reveal">
-        <span class="opcode">0x0D · VINSERT</span>
-        <h3>Vectors live with your data</h3>
-        <p>Store embeddings as keys, then query a per-namespace HNSW index, a quantized prefilter, or exact search. Cosine, dot product, and L2 metrics use SIMD distance kernels.</p>
-      </article>
-      <article class="fcard reveal">
-        <span class="opcode">0x09 · EXEC</span>
-        <h3>Procedures compiled into the binary</h3>
-        <p>Run native Zig handlers with access to the store, events, and cluster. Built-in memory and audit procedures give you a starting point; your handler chooses its locking and persistence behavior.</p>
-      </article>
-    </div>
-  </div>
-</section>
-
-<!-- ============ page 004: vector search ============ -->
-<hr class="tear" />
-<section class="pg" id="benchmarks">
-  <div class="wrap">
-    <p class="pghead"><span class="no">PAGE 004</span><span class="fill"></span><span>VECTOR SEARCH</span><span class="fill"></span><span>KEYS + CONTEXT</span></p>
-    <div class="split">
-      <div class="split-copy">
-        <h2>Your vectors belong with your records.</h2>
-        <p>Embeddings are ordinary <code>vec:&lt;ns&gt;:&lt;id&gt;</code> keys backed by the write-ahead log.
-          A derived index accelerates search within each namespace. Native vector inserts and
-          the Bun vector wrapper default to WORM; mutable vectors are an explicit choice.</p>
-        <ol class="dispatch">
-          <li><b>HNSW graph</b><span>Traverse a per-namespace graph and refine candidates with the selected metric.</span></li>
-          <li><b>Quantized prefilter</b><span>Rank a smaller candidate set with binary hashes, then refine using the original vectors.</span></li>
-          <li><b>Exact search</b><span>Scan the vectors directly when requested or when no suitable index is available.</span></li>
+      <p class="worm-out" data-w="out" role="status">Starting the engine…</p>
+      <aside class="rail" aria-label="WormWire frames for the same calls">
+        <div class="rail-head"><b>WormWire</b><span>on the wire</span><span class="fmt">[code][u32 len][payload]</span></div>
+        <ol class="tape" data-w="tape">
+            <li class="fr fr-out" title="magic, once per connection"><div class="fr-top"><span class="fr-dir">→</span><span class="fr-name">WW</span><span class="fr-size">2 B</span></div><code class="fr-hex">57 57</code><span class="fr-note">magic, once per connection</span></li>
+            <li class="fr fr-out" title="append_log_append(&quot;wormdb.dev&quot;, &quot;hello from wormdb.dev&quot;)"><div class="fr-top"><span class="fr-dir">→</span><span class="fr-name">EXEC</span><span class="fr-size">69 B</span></div><code class="fr-hex"><b>09</b> <i>00 00 00 40</i> 00 00 00 11 61 70 70 65 …</code><span class="fr-note">append_log_append(&quot;wormdb.dev&quot;, &quot;hello from wormdb.dev&quot;)</span></li>
+            <li class="fr fr-in" title="{&quot;seq&quot;:1, &quot;event_hash&quot;:…}"><div class="fr-top"><span class="fr-dir">←</span><span class="fr-name">VALUE</span><span class="fr-size">651 B</span></div><code class="fr-hex"><b>01</b> <i>00 00 02 86</i> 7b 22 73 65 71 22 3a 31 …</code><span class="fr-note">{&quot;seq&quot;:1, &quot;event_hash&quot;:…}</span></li>
+            <li class="fr fr-out" title="log:wormdb.dev ← {&quot;seq&quot;:1, &quot;event_hash&quot;:…}"><div class="fr-top"><span class="fr-dir">→</span><span class="fr-name">PUB</span><span class="fr-size">116 B</span></div><code class="fr-hex"><b>08</b> <i>00 00 00 6f</i> 00 00 00 0e 6c 6f 67 3a …</code><span class="fr-note">log:wormdb.dev ← {&quot;seq&quot;:1, &quot;event_hash&quot;:…}</span></li>
+            <li class="fr fr-push" title="pushed to each matching SUB connection"><div class="fr-top"><span class="fr-dir">⇉</span><span class="fr-name">EVENT</span><span class="fr-size">116 B ×3</span></div><code class="fr-hex"><b>04</b> <i>00 00 00 6f</i> 00 00 00 0e 6c 6f 67 3a …</code><span class="fr-note">pushed to each matching SUB connection</span></li>
         </ol>
-        <p class="section-note"><code>vsearch</code> searches one node. <code>vsearch_cluster</code>
-          is the separate fan-out procedure. Rebuild derived indexes with <code>vreindex</code>
-          after raw ingestion or WAL recovery beyond the last snapshot.</p>
-      </div>
-      <div>
-        <div class="jobcard">
-          <div class="jobcard-hd">FOLLOW THE DATA</div>
-          <pre><span class="jk">VINSERT / VBULKINSERT</span>
-    <span class="jc">write vector keys through the store</span>
-    KV + WAL
-        |
-    <span class="jg">derived namespace index</span>
-        |
-<span class="jk">EXEC vsearch</span>
-    <span class="jc">query locally, return nearest matches</span></pre>
+        <div class="subs">
+          <p class="subs-head">SUB <b>4 connections</b> prefix match</p>
+          <ul>
+            <li data-prefix="log:"><code>log:</code><span class="n">0</span></li>
+            <li data-prefix="log:wormdb"><code>log:wormdb</code><span class="n">0</span></li>
+            <li data-prefix="log:wormdb.dev"><code>log:wormdb.dev</code><span class="n">0</span></li>
+            <li class="miss" data-prefix="vec:" title="vec: does not match log:wormdb.dev"><code>vec:</code><span class="n">0</span></li>
+          </ul>
         </div>
-        <ul class="resources">
-          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/VECTOR_SEARCH.md">Explore vector search</a><span>Index lifecycle, metrics, and query modes.</span></li>
-          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/AGENT_MEMORY_DEMO.md">Explore agent memory</a><span>Memory procedures, retrieval, and verification.</span></li>
-          <li><a href="https://github.com/igorls/wormdb/blob/main/src/vector/bench.zig">Run the vector benchmark</a><span>Measure your build and hardware with the included harness.</span></li>
+        <p class="rail-note">Bytes follow <code>src/protocol/wire.zig</code> exactly. The browser build has no event bus, so this fan-out is drawn, not run. A server pushes the same EVENT frame to every connection whose SUB prefix matches.</p>
+      </aside>
+      <figcaption id="worm-cap"><b class="jsonly">Live, not a mock-up.</b> This is the WormDB engine compiled to WebAssembly, running an append log in your tab. Each segment is a write-once record that carries the hash of the one before it, and the head is the newest. <span class="jsonly">Hover a segment to read it, seal your own, or try to change one.</span><span class="nojs">JavaScript is off, so this is a still picture of the same log.</span></figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ================= wormwire band ================= -->
+<section class="section alt wireband" id="wormwire" aria-labelledby="wire-title">
+  <div class="wrap">
+    <div class="head split">
+      <div>
+        <p class="kicker">WormWire</p>
+        <h2 id="wire-title">Five bytes of header. Then your data.</h2>
+      </div>
+      <p class="lede">Every request, reply, and pushed event is one binary frame: a code byte, a big-endian length, the payload. A reader knows how much to expect after five bytes, so there is nothing to scan and no text to parse.</p>
+    </div>
+
+    <figure class="anatomy">
+      <div class="anatomy-bytes" role="img" aria-label="An EVENT frame, 116 bytes in total: code 04, length 111, channel length 14, channel log:wormdb.dev, message length 89, then the JSON message.">
+        <span class="grp g-code"><span class="bx">04</span><span class="lab"><b>code</b> EVENT</span></span>
+        <span class="grp g-len"><span class="bx">00 00 00 6f</span><span class="lab"><b>length</b> u32 BE · 111</span></span>
+        <span class="grp g-meta"><span class="bx">00 00 00 0e</span><span class="lab"><b>channel</b> 14 B</span></span>
+        <span class="grp g-chan"><span class="bx">6c 6f 67 3a 77 6f 72 6d 64 62 2e 64 65 76</span><span class="lab">"log:wormdb.dev"</span></span>
+        <span class="grp g-meta"><span class="bx">00 00 00 59</span><span class="lab"><b>message</b> 89 B</span></span>
+        <span class="grp g-msg"><span class="bx">7b 22 73 65 71 22 3a 31 2c 22 65 76 …</span><span class="lab">{"seq":1,"event_hash":…}</span></span>
+        <span class="sum"><b>5 B</b> header + <b>111 B</b> payload = <b>116 B</b> on the wire</span>
+      </div>
+      <figcaption>The 116-byte EVENT frame a server pushes to every <code>SUB log:</code> connection when the hero's first record is published. Request and reply frames share the same header (<a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/index.md">protocol reference</a>).</figcaption>
+    </figure>
+
+    <ul class="wb-facts">
+      <li><b>1 connection</b><span>carries pipelined requests, their replies, and the events your subscriptions match. The TCP server coalesces pipelined replies into fewer writes.</span></li>
+      <li><b>Prefix + filter</b><span><code>SUB orders:</code> matches every channel under the prefix, and an optional predicate filters events on the server before they are sent.</span></li>
+      <li><b>16 MiB</b><span>largest frame. Listeners that require auth accept only 16 KiB frames until <code>AUTH</code> succeeds.</span></li>
+      <li><b>4.8×</b><span>the REST lane's ops/s in the repository's <a href="https://github.com/igorls/wormdb/blob/main/docs/architecture/benchmarks.md">browser benchmark</a> (4.4× with auth on): WormWire over WebSocket, localhost Docker, 80/20 read/write, 16 KB payloads, 32 in flight.</span></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ================= features ================= -->
+<section class="section" id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <div class="head split">
+      <div>
+        <p class="kicker">Features</p>
+        <h2 id="features-title">One engine, the parts you usually bolt on.</h2>
+      </div>
+      <p class="lede">Immutable records, server-side logic, tamper-evident logs, embeddings, and live events share one store, one protocol, and one durability path, so they replicate and recover together.</p>
+    </div>
+
+    <ol class="ledger">
+      <li>
+        <span class="no">01</span>
+        <h3>Pub/sub with filters</h3>
+        <p>Subscribe to a channel prefix and filter events on the server. Matching events arrive as <code>EVENT</code> frames on the connection you already have, and on Linux idle subscribers park on an epoll reactor instead of holding a worker thread.</p>
+        <span class="t">SUB orders: · PUB</span>
+      </li>
+      <li>
+        <span class="no">02</span>
+        <h3>Write-once records</h3>
+        <p>Set the WORM flag on a write and storage rejects every later <code>SET</code> and <code>DEL</code> on that key. The flag lives in the WAL and snapshots and replicates with the key.</p>
+        <span class="t">SET key value --worm</span>
+      </li>
+      <li>
+        <span class="no">03</span>
+        <h3>Verifiable append logs</h3>
+        <p>Hash-chained logs with Merkle mountain range proofs, Ed25519-signed checkpoints, witness co-signatures, and proof bundles anyone can verify offline.</p>
+        <span class="t">append_log_*</span>
+      </li>
+      <li>
+        <span class="no">04</span>
+        <h3>Stored procedures</h3>
+        <p>More than 50 native Zig handlers run next to the data under shard locks, so a multi-key operation finishes in one round trip. Add your own, or ship them in a domain package.</p>
+        <span class="t">EXEC name args…</span>
+      </li>
+      <li>
+        <span class="no">05</span>
+        <h3>Vector search</h3>
+        <p>Embeddings stored beside your keys. Per-namespace HNSW, binary quantization, RaBitQ, or exact search with cosine, dot, and L2, plus filtered search and clustering.</p>
+        <span class="t">vsearch · vsearch_filtered</span>
+      </li>
+      <li>
+        <span class="no">06</span>
+        <h3>Agent memory</h3>
+        <p>Text, metadata, and embeddings in one request. A namespace pins its embedding model, queries blend in recency and filters, and health checks report index drift.</p>
+        <span class="t">mem_add · mem_query</span>
+      </li>
+      <li>
+        <span class="no">07</span>
+        <h3>Access control</h3>
+        <p>On by default. Ed25519-signed capability tokens grant operations on key patterns, with namespace-scoped minting, revocation, and per-IP and per-second limits.</p>
+        <span class="t">AUTH · auth_mint_scoped</span>
+      </li>
+      <li>
+        <span class="no">08</span>
+        <h3>Durable storage</h3>
+        <p>A 256-shard store with an ordered index, a CRC32-checked write-ahead log with group commit, snapshots, and read-only memory-mapped segments for large static tables.</p>
+        <span class="t">WAL · SAVE · .wseg · .wsst</span>
+      </li>
+      <li>
+        <span class="no">09</span>
+        <h3>Encrypted clustering</h3>
+        <p>Gossip discovery with no coordinator, mutually authenticated replication encrypted per session, and org-scoped sharing between trusted organizations.</p>
+        <span class="t">--cluster <span class="lnx">· Linux</span></span>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<!-- ================= use it ================= -->
+<section class="section alt" id="use" aria-labelledby="use-title">
+  <div class="wrap two">
+    <div>
+      <p class="kicker">For application teams</p>
+      <h2 id="use-title">Run one binary. Talk to it from anywhere.</h2>
+      <p class="lede">WormDB speaks WormWire, a small binary protocol. Use the supplied clients from a service, a browser, or a terminal.</p>
+
+      <ul class="checks">
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>One binary, one JSON file</b><span>Build <code>wormdb</code>, point it at a config, and it listens on port 6389. CLI flags override the file.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Clients for each layer</b><span>A Bun/TypeScript client with reconnect, pub/sub, vectors, and append logs; a browser client over the WebSocket gateway; and a command-line client.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Locked by default</b><span>Authentication is on unless you turn it off, and protected commands stay locked until you configure token keys.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Tools to operate it</b><span><code>STATUS</code> reports health and counters. An admin UI, a KV explorer, and Dockerfiles live in the repository.</span></div></li>
+      </ul>
+
+      <div class="uses">
+        <h3>What teams build with it</h3>
+        <ul>
+          <li><b>Audit trails</b><span class="procs"><code>SET --worm</code><code>append_log_*</code></span></li>
+          <li><b>Live feeds and chat</b><span class="procs"><code>chat_send</code><code>SUB</code></span></li>
+          <li><b>Semantic search and RAG</b><span class="procs"><code>vinsert</code><code>vsearch_filtered</code></span></li>
+          <li><b>Agent memory</b><span class="procs"><code>mem_add</code><code>mem_query</code></span></li>
+          <li><b>Work leases</b><span class="procs"><code>append_log_claim</code></span></li>
+          <li><b>Verifiable receipts</b><span class="procs"><code>append_log_proof_bundle</code></span></li>
         </ul>
+      </div>
+    </div>
+
+    <div class="code-tabs" data-tabs data-label="Client examples">
+      <div class="tablist">
+        <button class="tab" type="button">Bun · TypeScript</button>
+        <button class="tab" type="button">Browser</button>
+        <button class="tab" type="button">CLI</button>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">example.ts</span><span class="panel-title">Bun · TypeScript</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="k">import</span> { WormDB } <span class="k">from</span> <span class="s">"./apps/bun/src/lib/wormdb"</span>;
+
+<span class="k">const</span> db = <span class="k">new</span> <span class="f">WormDB</span>({ host: <span class="s">"127.0.0.1"</span>, port: <span class="n">6389</span> });
+
+<span class="c">// Events share the connection with replies.</span>
+<span class="k">const</span> sub = <span class="k">await</span> db.<span class="f">subscribe</span>(<span class="s">"orders:"</span>, (evt) =&gt; {
+  console.<span class="f">log</span>(evt.channel, evt.message);
+});
+
+<span class="k">await</span> db.<span class="f">set</span>(<span class="s">"receipt:42"</span>, <span class="s">"paid"</span>, { worm: <span class="k">true</span> });
+<span class="k">await</span> db.<span class="f">set</span>(<span class="s">"receipt:42"</span>, <span class="s">"refunded"</span>)
+  .<span class="f">catch</span>((e) =&gt; console.<span class="f">log</span>(e.message)); <span class="c">// WORM violation</span>
+
+<span class="k">await</span> db.<span class="f">pub</span>(<span class="s">"orders:new"</span>, <span class="s">"order-42"</span>);
+<span class="k">const</span> receipt = <span class="k">await</span> db.appendLog.<span class="f">append</span>(<span class="s">"deploys"</span>, <span class="s">"v1.4.0 approved"</span>);
+console.<span class="f">log</span>(receipt.seq, receipt.event_hash);
+
+<span class="k">await</span> sub.<span class="f">unsubscribe</span>();
+<span class="k">await</span> db.<span class="f">close</span>();</code></pre>
+        <p class="panel-note">Run it with <code>bun run example.ts</code> from the repository root. The client also covers <code>mget</code>, cursor scans, <code>AUTH</code>, and vectors. See the <a href="https://github.com/igorls/wormdb/blob/main/docs/getting-started/clients.md">clients guide</a>.</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">app.ts</span><span class="panel-title">Browser</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="k">import</span> { WormDB } <span class="k">from</span> <span class="s">"./apps/browser/src/index"</span>;
+
+<span class="c">// Start the server with --gateway-port 6390.</span>
+<span class="c">// With auth on, pass { url, tokenProvider } instead.</span>
+<span class="k">const</span> db = <span class="k">new</span> <span class="f">WormDB</span>(<span class="s">"ws://localhost:6390"</span>);
+<span class="k">await</span> db.<span class="f">connect</span>();
+
+<span class="k">await</span> db.<span class="f">subscribe</span>(<span class="s">"chat:lobby"</span>, (channel, message) =&gt; {
+  <span class="f">render</span>(channel, message);
+});
+
+<span class="k">await</span> db.<span class="f">publish</span>(<span class="s">"chat:lobby"</span>, <span class="s">"hello from the browser"</span>);
+<span class="k">await</span> db.<span class="f">set</span>(<span class="s">"draft:ada"</span>, <span class="s">"saved"</span>);
+<span class="k">const</span> views = <span class="k">await</span> db.<span class="f">exec</span>(<span class="s">"increment"</span>, <span class="s">"page:views"</span>);</code></pre>
+        <p class="panel-note">The gateway carries WormWire frames over WebSocket with the same token checks as TCP. See <a href="https://github.com/igorls/wormdb/blob/main/docs/operations/gateways.md">gateways</a>.</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">terminal</span><span class="panel-title">CLI</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="k">alias</span> wdb=<span class="s">"bun run apps/bun/src/bin/client.ts"</span>
+
+wdb SET audit:001 ready --worm   <span class="c"># OK</span>
+wdb SET audit:001 changed        <span class="c"># ERR: WORM violation: key is immutable</span>
+wdb EXEC increment hits 5        <span class="c"># 5</span>
+wdb EXEC scan audit:             <span class="c"># keys under the prefix, as JSON</span>
+wdb PUB orders:new order-42      <span class="c"># delivered to subscribers</span>
+wdb --host 10.0.0.5 STATUS       <span class="c"># key=value health lines</span></code></pre>
+        <p class="panel-note">One command per run. Redis clients and <code>telnet</code> don't speak WormWire; use these clients or implement the <a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/index.md">protocol</a>.</p>
       </div>
     </div>
   </div>
 </section>
 
-<!-- ============ page 005: replication topology ============ -->
-<hr class="tear" />
-<section class="pg" id="cluster">
-  <div class="wrap">
-    <p class="pghead"><span class="no">PAGE 005</span><span class="fill"></span><span>REPLICATION TOPOLOGY</span><span class="fill"></span><span>0x05 · CLUSTER STATUS</span></p>
-
-    <div class="split">
-      <div class="split-copy">
-        <h2>Start local. Connect peers on Linux.</h2>
-        <p>
-          <a href="https://github.com/igorls/meshguard">MeshGuard</a> supplies SWIM gossip,
-          node identity, and WireGuard integration. WormDB adds best-effort replication and
-          full-state synchronization for joining peers.
-        </p>
-        <ul class="mesh-list">
-          <li><b>Discovery</b> — a new node joins through a seed and learns its peers.</li>
-          <li><b>Trust</b> — configure org-trust grants and node certificates for replication authorization.</li>
-          <li><b>Transport</b> — replication uses TCP; verify that the actual route is protected by a tunnel or another secure transport.</li>
-          <li><b>Write behavior</b> — the local commit is authoritative. Replication failures are logged without failing the client write.</li>
-        </ul>
-        <p class="section-note">Replication does not provide quorum acknowledgements.
-          Windows currently supports single-node operation.</p>
-
-
+<!-- ================= build on it ================= -->
+<section class="section" id="build" aria-labelledby="build-title">
+  <div class="wrap two flip">
+    <div class="code-tabs" data-tabs data-label="Engine examples">
+      <div class="tablist">
+        <button class="tab" type="button">Zig procedure</button>
+        <button class="tab" type="button">C FFI</button>
+        <button class="tab" type="button">Swift</button>
+        <button class="tab" type="button">WebAssembly</button>
       </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">src/procedures/approve.zig</span><span class="panel-title">Zig procedure</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="c">//! EXEC approve &lt;doc&gt; &lt;reviewer&gt;</span>
+<span class="k">const</span> Ctx = <span class="f">@import</span>(<span class="s">"context.zig"</span>).Ctx;
+<span class="k">const</span> usage = <span class="s">"usage: approve &lt;doc&gt; &lt;reviewer&gt;"</span>;
 
-      <div>
-        <div class="jobcard">
-          <div class="jobcard-hd">FOLLOW A WRITE</div>
-          <pre><span class="jk">Client → local node</span>
-    <span class="jg">local commit: store + write-ahead log</span>
-        |
-    replication attempts → peers
-    <span class="jc">peer failure does not undo local commit</span>
-        |
-    <span class="jk">client response</span></pre>
-        </div>
-        <p class="figure-note">Choose trust and network settings before connecting nodes.
-          <a href="https://github.com/igorls/wormdb/blob/main/docs/architecture/replication-proofs.md">Configure replication trust</a>.</p>
+<span class="k">pub fn</span> <span class="f">execute</span>(ctx: *Ctx) <span class="k">anyerror</span>!Ctx.Result {
+    <span class="k">const</span> doc = ctx.<span class="f">arg</span>(<span class="n">0</span>) <span class="k">orelse return</span> ctx.<span class="f">err</span>(usage);
+    <span class="k">const</span> who = ctx.<span class="f">arg</span>(<span class="n">1</span>) <span class="k">orelse return</span> ctx.<span class="f">err</span>(usage);
+
+    <span class="k">const</span> key = ctx.<span class="f">fmt</span>(<span class="s">"approval:{s}"</span>, .{doc});
+    <span class="k">try</span> ctx.<span class="f">requireWrite</span>(key);
+    ctx.<span class="f">lockKey</span>(key);
+
+    <span class="k">if</span> (ctx.<span class="f">exists</span>(key)) <span class="k">return</span> ctx.<span class="f">err</span>(<span class="s">"already approved"</span>);
+    <span class="k">try</span> ctx.<span class="f">setDurableWorm</span>(key, who); <span class="c">// WAL + replication, write-once</span>
+    ctx.<span class="f">publish</span>(<span class="s">"approvals:new"</span>, doc);
+    <span class="k">return</span> ctx.<span class="f">ok</span>();
+}
+
+<span class="c">// registry.zig: one entry in the PROCEDURES table</span>
+.{ .name = <span class="s">"approve"</span>, .func = approve.execute },</code></pre>
+        <p class="panel-note">The handler, a registry entry, and a re-export in <code>mod.zig</code>. <code>ctx.setDurable*</code> writes through the WAL and replicates; the raw <code>ctx.set</code> helpers skip both. Read the <a href="https://github.com/igorls/wormdb/blob/main/docs/architecture/procedures.md">procedure guide</a> first.</p>
       </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">main.c</span><span class="panel-title">C FFI</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="k">#include</span> <span class="s">&lt;stdio.h&gt;</span>
+<span class="k">#include</span> <span class="s">&lt;string.h&gt;</span>
+<span class="k">#include</span> <span class="s">"wormdb.h"</span>
+
+<span class="k">#define</span> S(x) (<span class="k">const unsigned char</span> *)(x), strlen(x)
+
+<span class="k">int</span> <span class="f">main</span>(<span class="k">void</span>) {
+    wormdb_Db *db = <span class="f">wormdb_open</span>(<span class="s">"./data"</span>, WORMDB_PERSIST_FULL);
+    <span class="k">if</span> (!db) <span class="k">return</span> <span class="n">1</span>;
+
+    <span class="f">wormdb_set_worm</span>(db, S(<span class="s">"audit:001"</span>), S(<span class="s">"ready"</span>));
+    <span class="k">if</span> (<span class="f">wormdb_set</span>(db, S(<span class="s">"audit:001"</span>), S(<span class="s">"changed"</span>)) == WORMDB_ERR)
+        <span class="f">puts</span>(<span class="s">"rejected: key is write-once"</span>);
+
+    <span class="k">unsigned char</span> *val; <span class="k">size_t</span> len;
+    <span class="k">if</span> (<span class="f">wormdb_get</span>(db, S(<span class="s">"audit:001"</span>), &amp;val, &amp;len) == WORMDB_OK) {
+        <span class="f">printf</span>(<span class="s">"%.*s\n"</span>, (<span class="k">int</span>)len, val);
+        <span class="f">wormdb_free</span>(val, len);
+    }
+    <span class="f">wormdb_close</span>(db);
+    <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+        <p class="panel-note">Link <code>libwormdb_ffi</code> from <code>zig build ffi</code>. The FFI also scans prefixes, appends and verifies logs, and builds and checks proof bundles. A handle is safe to share across threads. See the <a href="https://github.com/igorls/wormdb/blob/main/ffi/README.md">FFI guide</a>.</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">main.swift</span><span class="panel-title">Swift</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="c">// Compiled with ffi/swift/WormDB.swift over libwormdb_ffi</span>
+<span class="k">let</span> db = <span class="k">try</span> <span class="f">WormDB</span>(path: <span class="s">"./data"</span>, persistence: .full)
+<span class="k">try</span> db.<span class="f">set</span>(<span class="s">"audit:001"</span>, <span class="s">"ready"</span>, worm: <span class="k">true</span>)
+
+<span class="k">do</span> {
+    <span class="k">try</span> db.<span class="f">set</span>(<span class="s">"audit:001"</span>, <span class="s">"changed"</span>)
+} <span class="k">catch</span> WormDB.WormDBError.writeFailed {
+    <span class="f">print</span>(<span class="s">"rejected: key is write-once"</span>)
+}
+
+<span class="f">print</span>(<span class="k">try</span> db.<span class="f">getString</span>(<span class="s">"audit:001"</span>) ?? <span class="s">"missing"</span>)</code></pre>
+        <p class="panel-note">Android gets the same engine through JNI and Kotlin in <a href="https://github.com/igorls/wormdb/tree/main/ffi/android">ffi/android</a>.</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span class="file">host.mjs</span><span class="panel-title">WebAssembly</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code><span class="k">import</span> { createWasi } <span class="k">from</span> <span class="s">"./scripts/wasi-shim.mjs"</span>;
+
+<span class="k">const</span> memRef = {};
+<span class="k">const</span> { instance } = <span class="k">await</span> WebAssembly.<span class="f">instantiateStreaming</span>(
+  <span class="f">fetch</span>(<span class="s">"wormdb_ffi.wasm"</span>),
+  { wasi_snapshot_preview1: <span class="f">createWasi</span>(memRef) },
+);
+<span class="k">const</span> ex = instance.exports;
+memRef.buffer = ex.memory;
+
+<span class="c">// Strings and structs live in buffers from ex.wormdb_alloc;</span>
+<span class="c">// scripts/smoke-worm-log.mjs shows the helpers.</span>
+<span class="k">const</span> db = ex.<span class="f">wormdb_open</span>(dir.ptr, <span class="n">2</span>); <span class="c">// 2 = in memory</span>
+ex.<span class="f">wormdb_append_log</span>(db, log.ptr, log.len, msg.ptr, msg.len, <span class="n">0</span>, <span class="n">0</span>, <span class="n">0n</span>, receipt);
+ex.<span class="f">wormdb_append_log_verify</span>(db, log.ptr, log.len, report);</code></pre>
+        <p class="panel-note">Build with <code>zig build wasm -Dtarget=wasm32-wasi</code>. The module is single-threaded and needs no <code>SharedArrayBuffer</code> or cross-origin isolation. See <a href="https://github.com/igorls/wormdb/blob/main/docs/wasm.md">WebAssembly</a>.</p>
+      </div>
+    </div>
+
+    <div>
+      <p class="kicker">For engine developers</p>
+      <h2 id="build-title">Put your logic in the engine, or the engine in your app.</h2>
+      <p class="lede">Extend the server with compiled procedures and domain packages, or link the same storage engine into a process, a phone, or a browser tab.</p>
+
+      <ul class="checks">
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Write procedures in Zig</b><span>A handler, a registry entry, and a re-export. The <code>Ctx</code> API handles arguments, shard locks, durable writes, events, and responses, and the built-ins show the patterns.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Ship a domain package</b><span>Keep application logic in its own repository. Its <code>manifest</code> registers procedures, HTTP routes, JSON-RPC methods, and segment tables at startup, and a name that collides with a built-in fails the build.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Embed the engine</b><span>Import the Zig module, call the C FFI, use the Swift and Android wrappers, or load the WebAssembly build in a page with no filesystem.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Speak the protocol</b><span>WormWire frames are <code>[1B command][4B length][payload]</code>, and the <a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/commands.md">command reference</a> documents every payload, so you can write a client in any language.</span></div></li>
+      </ul>
     </div>
   </div>
 </section>
 
-<!-- ============ page 006: installation ============ -->
-<hr class="tear" />
-<section class="pg" id="install">
+<!-- ================= proofs ================= -->
+<section class="section alt" id="proofs" aria-labelledby="proofs-title">
   <div class="wrap">
-    <p class="pghead"><span class="no">PAGE 006</span><span class="fill"></span><span>INSTALLATION</span><span class="fill"></span><span>ZIG 0.16.0 + BUN</span></p>
+    <div class="head split">
+      <div>
+        <p class="kicker">Verifiable logs</p>
+        <h2 id="proofs-title">Prove what a log contains, to anyone.</h2>
+      </div>
+      <p class="lede">The <code>append_log_*</code> procedures turn a key prefix into a tamper-evident log. Each step produces something you can hand to a third party.</p>
+    </div>
 
-    <h2>Run your first write-once record.</h2>
-    <p class="lede">Build from source, start on localhost, and try the Bun client. You need Git, Zig 0.16.0, and Bun.</p>
+    <ol class="flow">
+      <li><h3>Append</h3><p>Each record is stored write-once and names the hash of the record before it.</p><code>append_log_append</code></li>
+      <li><h3>Prove inclusion</h3><p>Records feed a Merkle mountain range, so a short proof shows one record is in the log.</p><code>append_log_mmr_proof</code></li>
+      <li><h3>Sign a checkpoint</h3><p>Ed25519 signs a sequence range and its MMR root, stored as a WORM record.</p><code>append_log_checkpoint</code></li>
+      <li><h3>Get a witness</h3><p>A second party countersigns the checkpoint. Logs request, import, and verify those receipts.</p><code>append_log_witness</code></li>
+      <li><h3>Verify offline</h3><p>A portable bundle anyone can check without the server, including through the C FFI or WebAssembly.</p><code>append_log_proof_bundle</code></li>
+    </ol>
 
-    <div class="qs-grid">
-      <div class="qs-pane">
-        <h3>1. Build and start the server</h3>
-        <figure class="code">
-          <button class="copy-btn" data-copy aria-label="Copy build commands">COPY</button>
-          <pre>git clone https://github.com/igorls/wormdb.git
+    <div class="aside-grid">
+      <div class="aside"><p><b>Coordination claims.</b> <code>append_log_claim</code> records task leases with a hybrid logical clock, so workers claim, release, and supersede work without a coordinator.</p></div>
+      <div class="aside"><p><b>Prefix roots.</b> <code>proof_prefix_root</code> computes a deterministic root over every key under a prefix. Cluster sync uses it to compare peers.</p></div>
+      <div class="aside"><p><b>Specs.</b> Read the <a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/append-log.md">append log</a> and <a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/proofs.md">proof bundle</a> formats.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= vectors ================= -->
+<section class="section" id="vectors" aria-labelledby="vectors-title">
+  <div class="wrap two flip">
+    <figure class="fig vector-figure">
+      <svg viewBox="0 0 520 340" role="img" aria-labelledby="vec-t vec-d">
+        <title id="vec-t">Vector write and search paths</title>
+        <desc id="vec-d">VINSERT writes a durable raw vector and updates its serving index. A local VSEARCH query selects an available HNSW, quantized, or exact search path and returns top-k results.</desc>
+        <defs>
+          <marker id="v-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path class="v-arrowhead" d="M0 0L8 4L0 8Z"/>
+          </marker>
+        </defs>
+        <rect class="v-panel" x=".5" y=".5" width="519" height="339" rx="12"/>
+        <g aria-hidden="true">
+          <text class="v-label" x="20" y="25">WRITE PATH · VINSERT</text>
+          <rect class="v-node data" x="20" y="40" width="186" height="76" rx="9"/>
+          <circle class="v-data" cx="34" cy="58" r="3"/>
+          <text class="v-label" x="44" y="61">DURABLE KEY</text>
+          <text class="v-code" x="32" y="83">vec:docs:42</text>
+          <text class="v-detail" x="32" y="101">raw f32 · WAL + peers</text>
+
+          <rect class="v-node index" x="314" y="40" width="186" height="76" rx="9"/>
+          <circle class="v-index" cx="328" cy="58" r="3"/>
+          <text class="v-label" x="338" y="61">SERVING INDEX</text>
+          <text class="v-code" x="326" y="83">HNSW + quantized</text>
+          <text class="v-detail" x="326" y="101">derived · rebuildable</text>
+
+          <rect class="v-route" x="226" y="61" width="68" height="36" rx="8"/>
+          <text class="v-code v-accent" x="236" y="83">VINSERT</text>
+          <path class="v-arrow v-flow" d="M226 79H209"/>
+          <path class="v-arrow v-flow" d="M294 79H311"/>
+
+          <path class="v-rule" d="M20 143H500"/>
+          <text class="v-label" x="20" y="164">READ PATH · VSEARCH · LOCAL NODE</text>
+
+          <rect class="v-node query" x="20" y="182" width="90" height="76" rx="9"/>
+          <text class="v-label" x="32" y="203">QUERY</text>
+          <text class="v-code" x="32" y="225">f32</text>
+          <text class="v-detail" x="32" y="243">embedding</text>
+
+          <rect class="v-route" x="136" y="182" width="86" height="76" rx="9"/>
+          <text class="v-label" x="148" y="203">DISPATCH</text>
+          <text class="v-code v-accent" x="148" y="225">AUTO</text>
+          <text class="v-detail" x="148" y="243">by namespace</text>
+
+          <rect class="v-node" x="250" y="174" width="142" height="92" rx="9"/>
+          <text class="v-label" x="262" y="194">AVAILABLE PATH</text>
+          <rect class="v-route" x="261" y="202" width="120" height="16" rx="4"/>
+          <text class="v-detail" x="268" y="214">HNSW graph</text>
+          <rect class="v-route" x="261" y="222" width="120" height="16" rx="4"/>
+          <text class="v-detail" x="268" y="234">BQ / RaBitQ</text>
+          <rect class="v-route" x="261" y="242" width="120" height="16" rx="4"/>
+          <text class="v-detail" x="268" y="254">exact scan</text>
+
+          <rect class="v-node" x="420" y="182" width="80" height="76" rx="9"/>
+          <circle class="v-rank" cx="434" cy="200" r="3"/>
+          <text class="v-label" x="444" y="203">RESULT</text>
+          <text class="v-code" x="432" y="225">TOP-K</text>
+          <text class="v-detail" x="432" y="243">ids + scores</text>
+
+          <path class="v-arrow v-flow" d="M110 220H133"/>
+          <path class="v-arrow v-flow" d="M222 220H247"/>
+          <path class="v-arrow v-flow" d="M392 220H417"/>
+          <text class="v-detail" x="20" y="302">COSINE · DOT · L2</text>
+          <text class="v-detail" x="278" y="302">metric fixed per namespace</text>
+        </g>
+      </svg>
+      <figcaption>
+        Durable vectors are the source data; indexes are serving structures. The diagram shows the paths, not a latency benchmark.
+      </figcaption>
+    </figure>
+
+    <div>
+      <p class="kicker">Vector search · local-node</p>
+      <h2 id="vectors-title">Your vectors stay keys. Search follows the index.</h2>
+      <p class="lede">Raw <code>f32</code> embeddings live at <code>vec:&lt;ns&gt;:&lt;id&gt;</code> and use the normal durable, replicated write path. Namespace indexes are serving structures; each namespace fixes its metric on the first insert.</p>
+
+      <ol class="vector-steps">
+        <li><span class="no">01</span><span><b>Write once. Keep the source.</b><code>VINSERT</code> stores the full-precision vector through WAL and replication; the serving index doesn't replace the durable key.</span></li>
+        <li><span class="no">02</span><span><b>Choose a search path.</b><code>vsearch</code> auto favors a matching HNSW graph, then tries a quantized path before exact scan. Explicit modes select exact or quantized search; BQ rerank scores candidates against full-precision vectors.</span></li>
+        <li><span class="no">03</span><span><b>Go beyond nearest neighbors.</b><code>vsearch_filtered</code> applies metadata filters during search; <code>vcluster</code> finds communities; <code>vproject_2d</code> maps them. On Linux, <code>vsearch_cluster</code> fans out to peers.</span></li>
+      </ol>
+      <dl class="vector-opts">
+        <div><dt>Metrics</dt><dd><code>cosine</code><code>dot</code><code>L2</code></dd></div>
+        <div><dt>SIMD</dt><dd><code>AVX2</code><code>AVX-512</code><code>NEON</code><code>SSE2</code><code>simd128</code></dd></div>
+      </dl>
+      <p class="vector-foot">No published performance numbers here. Measure your workload with the <a href="https://github.com/igorls/wormdb/tree/main/bench/vector">vector benchmark harness</a> and see implementation details in the <a href="https://github.com/igorls/wormdb/blob/main/docs/VECTOR_SEARCH.md">vector search guide</a>.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= cluster ================= -->
+<section class="section alt" id="cluster" aria-labelledby="cluster-title">
+  <div class="wrap two">
+    <div>
+      <p class="kicker">Clustering · Linux</p>
+      <h2 id="cluster-title">Replicate across organizations without a coordinator.</h2>
+      <p class="lede"><a href="https://github.com/igorls/meshguard">MeshGuard</a> provides SWIM gossip discovery, failure detection, node identity, and WireGuard tunnels. WormDB replicates over its own authenticated, encrypted stream on top.</p>
+      <ul class="checks">
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Certified nodes only</b><span>Peers run a mutual W3 handshake before any data flows, each proving membership in a trusted org. Gossip admits only certified nodes.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Encrypted per session</b><span>The replication stream is encrypted with ChaCha20-Poly1305, whatever route it takes.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Org-scoped sharing</b><span>Your own org receives everything; other orgs receive only the key prefixes their grants name. <code>trust_grant</code> and <code>trust_revoke</code> record signed delegations.</span></div></li>
+        <li><svg aria-hidden="true"><use href="#i-check"/></svg><div><b>Visible sync state</b><span>Joining peers get a full-state sync. <code>CLUSTER PEERS</code> reports each peer as healthy, behind, ahead, or diverged.</span></div></li>
+      </ul>
+      <div class="caveats">
+        <b>Know the trade-offs.</b>
+        <ul>
+          <li>A write commits locally first; a peer failure is logged and doesn't fail the client. There's no quorum and no split-brain protection.</li>
+          <li><code>--cluster-open</code> skips trust and encryption. Use it only on isolated test networks.</li>
+        </ul>
+      </div>
+    </div>
+
+    <figure class="fig">
+      <svg viewBox="0 0 560 360" role="img" aria-labelledby="topo-t topo-d">
+        <title id="topo-t">Two organizations replicating over encrypted links</title>
+        <desc id="topo-d">Org A runs two nodes that exchange every key. Org B runs one node that receives only the key prefixes granted to it. Every link is mutually authenticated and encrypted with ChaCha20-Poly1305.</desc>
+        <g aria-hidden="true">
+          <rect class="t-org" x="14" y="14" width="300" height="332" rx="18"/>
+          <text class="t-org-l" x="36" y="44">org A</text>
+          <rect class="t-org" x="352" y="14" width="194" height="332" rx="18"/>
+          <text class="t-org-l" x="374" y="44">org B</text>
+
+          <path class="t-edge" d="M128 132V228"/>
+          <path class="t-flow" d="M128 132V228"/>
+          <path class="t-flow rev" d="M136 132V228"/>
+          <text class="t-elabel" x="146" y="184">all keys</text>
+
+          <path class="t-edge" d="M208 104C290 104 300 180 382 180"/>
+          <path class="t-flow g" d="M208 104C290 104 300 180 382 180"/>
+          <path class="t-edge" d="M208 256C290 256 300 180 382 180"/>
+          <path class="t-flow g" d="M208 256C290 256 300 180 382 180"/>
+
+          <g transform="translate(282 130)"><circle class="t-lock" r="13"/><rect class="t-lock-i" x="-5" y="-1" width="10" height="7" rx="1.5"/><path class="t-lock-i" d="M-3 -1v-2.5a3 3 0 0 1 6 0V-1"/></g>
+          <g transform="translate(282 230)"><circle class="t-lock" r="13"/><rect class="t-lock-i" x="-5" y="-1" width="10" height="7" rx="1.5"/><path class="t-lock-i" d="M-3 -1v-2.5a3 3 0 0 1 6 0V-1"/></g>
+
+          <rect class="t-node" x="48" y="76" width="160" height="56" rx="12"/>
+          <circle class="t-dot" cx="66" cy="96" r="4"/>
+          <text class="t-name" x="78" y="100">node-1</text>
+          <text class="t-meta" x="66" y="120">certified · org A</text>
+
+          <rect class="t-node" x="48" y="228" width="160" height="56" rx="12"/>
+          <circle class="t-dot" cx="66" cy="248" r="4"/>
+          <text class="t-name" x="78" y="252">node-2</text>
+          <text class="t-meta" x="66" y="272">certified · org A</text>
+
+          <rect class="t-node t-node-b" x="382" y="152" width="146" height="56" rx="12"/>
+          <circle class="t-dot" cx="400" cy="172" r="4"/>
+          <text class="t-name" x="412" y="176">node-3</text>
+          <text class="t-meta" x="400" y="196">grant: audit:</text>
+
+          <text class="t-meta" x="374" y="240">receives only</text>
+          <text class="t-meta" x="374" y="256">granted prefixes</text>
+          <text class="t-elabel" x="36" y="326">W3 handshake · ChaCha20-Poly1305</text>
+        </g>
+      </svg>
+      <figcaption>
+        <span class="lg"><i style="background:var(--info)"></i>same-org replication</span>
+        <span class="lg"><i style="background:var(--seal)"></i>granted prefixes</span>
+        <span class="note">See <a href="https://github.com/igorls/wormdb/blob/main/docs/operations/clustering.md">clustering</a>.</span>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ================= platforms ================= -->
+<section class="section" id="platforms" aria-labelledby="platforms-title">
+  <div class="wrap">
+    <div class="head split">
+      <div>
+        <p class="kicker">Platforms</p>
+        <h2 id="platforms-title">Five native targets and the browser.</h2>
+      </div>
+      <p class="lede">CI runs the test suite on Linux and Windows. The release workflow builds every native target from a version tag, with SHA-256 checksums.</p>
+    </div>
+    <div class="table-wrap">
+      <table class="platforms">
+        <thead><tr><th scope="col">Target</th><th scope="col">Server</th><th scope="col">Clustering</th><th scope="col">Notes</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Linux x86_64</th><td data-label="Server" class="yes">Yes</td><td data-label="Clustering" class="yes">Yes</td><td class="note">Links libsodium by default; <code>-Dcrypto-backend=std</code> removes it</td></tr>
+          <tr><th scope="row">Linux aarch64</th><td data-label="Server" class="yes">Yes</td><td data-label="Clustering" class="yes">Yes</td><td class="note">Cross-compiled with <code>std.crypto</code></td></tr>
+          <tr><th scope="row">Windows x86_64</th><td data-label="Server" class="yes">Yes</td><td data-label="Clustering" class="no">No</td><td class="note">Single node, static binary. See <a href="https://github.com/igorls/wormdb/blob/main/docs/WINDOWS.md">Windows</a></td></tr>
+          <tr><th scope="row">macOS arm64, x86_64</th><td data-label="Server" class="yes">Yes</td><td data-label="Clustering" class="no">No</td><td class="note">Single node, <code>std.crypto</code></td></tr>
+          <tr><th scope="row">wasm32-wasi</th><td data-label="Server">FFI module</td><td data-label="Clustering" class="no">No</td><td class="note">In memory, single-threaded</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="build-opts">Build options: <code>-Doptimize=ReleaseSmall</code> for production, <code>-Dquic=true</code> for the QUIC/WebTransport gateway, <code>zig build ffi</code> for the embedding library, and <code>zig build wasm -Dtarget=wasm32-wasi</code> for the browser module.</p>
+  </div>
+</section>
+
+<!-- ================= quick start ================= -->
+<section class="section alt" id="start" aria-labelledby="start-title">
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker">Quick start</p>
+      <h2 id="start-title">From clone to a write-once record in a few minutes.</h2>
+      <p class="reqs">You need <code>Git</code> <code>Zig 0.17.0</code> and <code>Bun</code> for the client examples.</p>
+    </div>
+
+    <div class="steps">
+      <article class="step">
+        <div class="step-copy">
+          <h3>Build and start the server</h3>
+          <p>The build uses Zig's <code>std.crypto</code> backend, so it needs no libsodium, and fetches only the MeshGuard submodule.</p>
+          <p>The local configuration listens on <b>127.0.0.1:6389</b>, stores data in <code>./data</code>, and turns off authentication and the browser gateway. Keep it on your own machine. On Windows, start <code>.\zig-out\bin\wormdb.exe</code>.</p>
+        </div>
+        <div class="code-tabs">
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>git clone https://github.com/igorls/wormdb.git
 cd wormdb
 git submodule update --init deps/meshguard
 zig build -Doptimize=ReleaseSmall -Dcrypto-backend=std
-./zig-out/bin/wormdb --config examples/local.json</pre>
-        </figure>
-        <p class="qs-note">The <code>std</code> crypto backend avoids an external libsodium dependency.
-          The example binds to <b>127.0.0.1:6389</b> with authentication and the browser gateway disabled.</p>
-      </div>
-      <div class="qs-pane">
-        <h3>2. In another terminal, from the repo root</h3>
-        <figure class="code">
-          <button class="copy-btn" data-copy aria-label="Copy client commands">COPY</button>
-          <pre>bun run apps/bun/src/bin/client.ts SET audit:001 ready --worm
+./zig-out/bin/wormdb --config examples/local.json</code></pre>
+          </div>
+        </div>
+      </article>
+
+      <article class="step">
+        <div class="step-copy">
+          <h3>Write an immutable record</h3>
+          <p>In another terminal, from the repository root, write a WORM key and read it back. Then try to change or delete it.</p>
+          <p>Both rejected commands exit with a nonzero status. Use a fresh key if you repeat the example, or leave out <code>--worm</code> to create a mutable key.</p>
+        </div>
+        <div class="code-tabs">
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>bun run apps/bun/src/bin/client.ts SET audit:001 ready --worm
 bun run apps/bun/src/bin/client.ts GET audit:001
-
-<span class="c"># both commands below return a WORM violation</span>
 bun run apps/bun/src/bin/client.ts SET audit:001 changed
-bun run apps/bun/src/bin/client.ts DEL audit:001</pre>
-        </figure>
-        <p class="qs-note">The first two commands return <b>OK</b> and <b>ready</b>.
-          The next two demonstrate an immutable key. Use a fresh key to repeat the example.</p>
-      </div>
+bun run apps/bun/src/bin/client.ts DEL audit:001</code></pre>
+            <p class="out" aria-label="Expected output"><span class="o-ok">OK</span><span class="o-ok">ready</span><span class="o-err">ERR: WORM violation: key is immutable</span><span class="o-err">ERR: WORM violation: key is immutable</span></p>
+          </div>
+        </div>
+      </article>
+
+      <article class="step">
+        <div class="step-copy">
+          <h3>Run a stored procedure</h3>
+          <p><code>increment</code> prints <code>1</code>, then <code>6</code>. <code>scan</code> returns the keys under a prefix as JSON, and <code>STATUS</code> prints server health as <code>key=value</code> lines.</p>
+          <p>WormWire is binary: Redis clients, <code>telnet</code>, and text <code>PING</code> requests don't work with it.</p>
+        </div>
+        <div class="code-tabs">
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>bun run apps/bun/src/bin/client.ts EXEC increment visits
+bun run apps/bun/src/bin/client.ts EXEC increment visits 5
+bun run apps/bun/src/bin/client.ts EXEC scan audit:
+bun run apps/bun/src/bin/client.ts STATUS</code></pre>
+            <p class="out" aria-label="Expected output"><span class="o-ok">1</span><span class="o-ok">6</span><span>[{"k":"audit:001","v":"ready","ts":…}]</span><span>key=value health lines</span></p>
+          </div>
+        </div>
+      </article>
     </div>
-    <p class="section-note">Linux supports clustering; Windows supports the standalone server.
-      <a href="https://github.com/igorls/wormdb/blob/main/docs/WINDOWS.md">Windows setup</a> ·
-      <a href="https://github.com/igorls/wormdb/blob/main/SECURITY.md">Authentication and deployment limits</a></p>
 
+    <div class="next">
+      <a href="https://github.com/igorls/wormdb/blob/main/docs/getting-started/quick-start.md"><b>Full quick start</b><span>Including the Bun client in code.</span></a>
+      <a href="https://github.com/igorls/wormdb/blob/main/docs/index.md"><b>Documentation</b><span>Protocol, storage, proofs, and operations.</span></a>
+      <a href="https://github.com/igorls/wormdb/blob/main/examples/local.json"><b>Local config</b><span>The <code>examples/local.json</code> this guide uses.</span></a>
+    </div>
+  </div>
+</section>
 
-
-    <div class="qs-ctas">
-      <a class="btn btn-solid" href="https://github.com/igorls/wormdb/blob/main/README.md#quick-start">READ THE QUICK START</a>
-      <a class="btn btn-ghost" href="https://github.com/igorls/wormdb/blob/main/CONTRIBUTING.md">CONTRIBUTE ON GITHUB</a>
+<!-- ================= boundaries ================= -->
+<section class="section" id="boundaries" aria-labelledby="bounds-title">
+  <div class="wrap">
+    <div class="bounds">
+      <div>
+        <p class="kicker">Current boundaries</p>
+        <h2 id="bounds-title">What it doesn't do yet.</h2>
+        <p class="lede">WormDB is under active development. Read these before you trust it with important data.</p>
+        <div class="links-row">
+          <a class="btn btn-sm" href="https://github.com/igorls/wormdb/blob/main/SECURITY.md">SECURITY.md</a>
+          <a class="btn btn-sm" href="https://github.com/igorls/wormdb/blob/main/docs/PRODUCTION_READINESS.md">Production readiness</a>
+        </div>
+      </div>
+      <ul>
+        <li><b>No TLS on raw WormWire</b>Put the TCP listener behind a private network or a TLS tunnel, and configure token keys before you expose it.</li>
+        <li><b>Acknowledged before fsync</b>In <code>full</code> mode a write is acknowledged once it's queued for the WAL writer. A crash can lose the latest unflushed batch.</li>
+        <li><b>No quorum</b>Local commits are authoritative. There are no cross-node transactions and no split-brain protection.</li>
+        <li><b>Build from source</b>No binary release has been published yet. Docker images and QUIC builds need their own validation.</li>
+      </ul>
     </div>
   </div>
 </section>
 
 </main>
 
-<!-- ============ trailer page ============ -->
-<hr class="tear" />
-<footer>
+<footer class="foot">
   <div class="wrap">
-    <p class="eoj">*** END OF JOB ***</p>
-    <p class="eoj-stars">* * * * * * * * * * * * * * *</p>
-
     <div class="foot-grid">
-      <div>
-        <p class="foot-h">WormDB</p>
-        <p class="foot-tag">
-          An open-source engine for write-once records, compiled logic, and vector search.
-          Built in Zig. Released under MIT.
-        </p>
+      <div class="about">
+        <a class="brand" href="#top" aria-label="WormDB home">
+          <svg aria-hidden="true"><use href="#i-logo"/></svg>
+          <span style="color:inherit">Worm<span>DB</span></span>
+        </a>
+        <p>An open-source key-value engine in Zig that keeps its receipts.</p>
       </div>
       <div>
-        <p class="foot-h">Port policy</p>
-        <table class="ports">
-          <tr><td>6389</td><td>WormWire clients</td><td>TCP</td></tr>
-          <tr><td>51821</td><td>SWIM gossip</td><td>UDP</td></tr>
-          <tr><td>51830</td><td>WireGuard tunnels</td><td>UDP</td></tr>
-        </table>
-        <p class="qs-note" style="margin-top:12px">6389 — deliberately not 6379.</p>
-      </div>
-      <div>
-        <p class="foot-h">Elsewhere</p>
-        <ul class="foot-links">
-          <li><a href="https://github.com/igorls/wormdb">github.com/igorls/wormdb</a></li>
-          <li><a href="https://github.com/igorls/meshguard">meshguard (mesh layer)</a></li>
-          <li><a href="https://github.com/igorls/wormdb/tree/main/apps/bun">Bun reference client</a></li>
-          <li><a href="https://meshrooms.wormdb.dev/">Meshrooms</a></li>
-          <li><a href="https://github.com/igorls/wormdb/issues">Issues and feature requests</a></li>
-          <li><a href="https://github.com/igorls/wormdb/security">Report a vulnerability</a></li>
+        <h4>Product</h4>
+        <ul>
+          <li><a href="#wormwire">WormWire</a></li>
+          <li><a href="#features">Features</a></li>
+          <li><a href="#use">Use it</a></li>
+          <li><a href="#build">Build on it</a></li>
+          <li><a href="#platforms">Platforms</a></li>
+          <li><a href="#start">Quick start</a></li>
         </ul>
       </div>
+      <div>
+        <h4>Docs</h4>
+        <ul>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/index.md">Documentation</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/protocol/commands.md">Commands</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/architecture/procedures.md">Procedures</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/operations/persistence.md">Persistence</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/docs/THREAT_MODEL.md">Threat model</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Community</h4>
+        <ul>
+          <li><a href="https://github.com/igorls/wormdb">GitHub</a></li>
+          <li><a href="https://github.com/igorls/wormdb/issues">Issues</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/CONTRIBUTING.md">Contributing</a></li>
+          <li><a href="https://github.com/igorls/wormdb/blob/main/SECURITY.md">Report a vulnerability</a></li>
+          <li><a href="https://meshrooms.wormdb.dev/">Meshrooms</a></li>
+          <li><a href="https://github.com/igorls/meshguard">MeshGuard</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Default ports</h4>
+        <table class="ports">
+          <tbody>
+            <tr><td>6389</td><td>WormWire TCP</td></tr>
+            <tr><td>6390</td><td>WebSocket gateway</td></tr>
+            <tr><td>6393</td><td>QUIC gateway</td></tr>
+            <tr><td>51821</td><td>Gossip (UDP)</td></tr>
+            <tr><td>51830</td><td>WireGuard (UDP)</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
-
-    <div class="foot-end">
-      <span>FANFOLD PAPER FOLDS IN ZIGZAGS · THE SERVER IS WRITTEN IN ZIG · NOT A COINCIDENCE</span>
-      <span>MIT © 2026 IGOR LINS E SILVA</span>
+    <div class="legal">
+      <span>MIT © 2026 Igor Lins e Silva</span>
+      <span>Static page. No cookies, no trackers, no external requests.</span>
     </div>
   </div>
 </footer>
 
-</div><!-- /sheet -->
+<p class="sr-only" role="status" aria-live="polite" id="copyStatus"></p>
 
-<p class="code-status" id="copyStatus" role="status"></p>
 <script>
 (function () {
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-
-
-  /* ---- the line printer: whole lines print one at a time ---- */
-  var body = document.getElementById("printerBody");
-  var finalHTML = body.innerHTML;
-  var lines = [];
-  body.querySelectorAll(".p-line").forEach(function (l) { lines.push(l.outerHTML); });
-  var playing = false;
-
-  function print() {
-    if (reduced || playing) return;
-    playing = true;
-    body.innerHTML = "";
-    var i = 0;
-    (function next() {
-      if (i >= lines.length) { playing = false; body.innerHTML = finalHTML; return; }
-      var d = document.createElement("div");
-      d.innerHTML = lines[i++];
-      var line = d.firstChild;
-      line.style.opacity = "0";
-      body.appendChild(line);
-      /* a line printer slams the whole line at once */
-      setTimeout(function () { line.style.opacity = "1"; }, 30);
-      var isCmd = line.classList.contains("p-cmd");
-      setTimeout(next, isCmd ? 620 : 300 + Math.random() * 120);
-    })();
-  }
-
-  document.getElementById("replay").addEventListener("click", print);
-  if (!reduced) setTimeout(print, 600);
+  /* ---- tabs: ARIA tabs when JS runs; stacked panels without it ---- */
+  document.querySelectorAll("[data-tabs]").forEach(function (box, b) {
+    var list = box.querySelector(".tablist");
+    var tabs = Array.prototype.slice.call(list.querySelectorAll(".tab"));
+    var panels = Array.prototype.slice.call(box.querySelectorAll(".panel"));
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-label", box.getAttribute("data-label") || "Examples");
+    tabs.forEach(function (tab, i) {
+      var tid = "tab-" + b + "-" + i, pid = "panel-" + b + "-" + i;
+      tab.id = tid;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-controls", pid);
+      panels[i].id = pid;
+      panels[i].setAttribute("role", "tabpanel");
+      panels[i].setAttribute("aria-labelledby", tid);
+      panels[i].tabIndex = 0;
+      tab.addEventListener("click", function () { select(i, false); });
+      tab.addEventListener("keydown", function (e) {
+        var n = null;
+        if (e.key === "ArrowRight") n = (i + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") n = (i - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") n = 0;
+        else if (e.key === "End") n = tabs.length - 1;
+        if (n !== null) { e.preventDefault(); select(n, true); }
+      });
+    });
+    function select(idx, focus) {
+      tabs.forEach(function (t, i) {
+        var on = i === idx;
+        t.setAttribute("aria-selected", on ? "true" : "false");
+        t.tabIndex = on ? 0 : -1;
+        panels[i].hidden = !on;
+      });
+      if (focus) tabs[idx].focus();
+    }
+    select(0, false);
+  });
 
   /* ---- copy buttons ---- */
+  var status = document.getElementById("copyStatus");
   document.querySelectorAll("[data-copy]").forEach(function (btn) {
+    var label = btn.lastChild;
     btn.addEventListener("click", function () {
-      var pre = btn.parentElement.querySelector("pre");
+      var pre = btn.closest(".panel").querySelector("pre");
       function copyFailed() {
-        btn.textContent = "SELECT CODE";
+        label.textContent = "Select";
         var selection = window.getSelection();
         var range = document.createRange();
         range.selectNodeContents(pre);
         selection.removeAllRanges();
         selection.addRange(range);
-        document.getElementById("copyStatus").textContent = "Copy unavailable. Code selected; use your browser's copy command.";
+        status.textContent = "Copy unavailable. Code selected; use your browser's copy command.";
       }
       if (!navigator.clipboard) { copyFailed(); return; }
       navigator.clipboard.writeText(pre.textContent).then(function () {
-        btn.textContent = "COPIED";
-        document.getElementById("copyStatus").textContent = "Commands copied.";
-        setTimeout(function () { btn.textContent = "COPY"; }, 1400);
+        label.textContent = "Copied";
+        status.textContent = "Code copied.";
+        setTimeout(function () { label.textContent = "Copy"; }, 1400);
       }).catch(copyFailed);
     });
   });
 
-  /* ---- paper / fiche toggle ---- */
+  /* ---- mobile menu ---- */
+  var menu = document.getElementById("menu");
+  menu.querySelectorAll("a").forEach(function (a) {
+    a.addEventListener("click", function () { menu.open = false; });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && menu.open) { menu.open = false; menu.querySelector("summary").focus(); }
+  });
+  document.addEventListener("click", function (e) {
+    if (menu.open && !menu.contains(e.target)) menu.open = false;
+  });
+
+  /* ---- theme toggle ---- */
   var root = document.documentElement;
-  var label = document.getElementById("modeLabel");
+  var toggle = document.getElementById("themeToggle");
   var sysDark = window.matchMedia("(prefers-color-scheme: dark)");
+  var themeMeta = document.querySelector('meta[name="theme-color"]');
   function isDark() {
     var t = root.getAttribute("data-theme");
     return t ? t === "dark" : sysDark.matches;
   }
-  function renderMode() {
-    label.textContent = isDark() ? "FICHE" : "PAPER";
-    document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) {
-      m.setAttribute("content", isDark() ? "#111413" : "#FAF9F3");
-    });
+  function render() {
+    var dark = isDark();
+    toggle.setAttribute("data-mode", dark ? "dark" : "light");
+    toggle.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+    themeMeta.setAttribute("content", dark ? "#0A0C10" : "#F7F7F4");
   }
-  document.getElementById("modeToggle").addEventListener("click", function () {
+  toggle.addEventListener("click", function () {
     var next = isDark() ? "light" : "dark";
     root.setAttribute("data-theme", next);
     try { localStorage.setItem("wormdb-theme", next); } catch (e) {}
-    renderMode();
+    render();
   });
-  sysDark.addEventListener("change", renderMode);
-  renderMode();
+  if (sysDark.addEventListener) sysDark.addEventListener("change", render);
+  render();
+
+  /* ---- WormWire band: run the parse sweep only while it is on screen ---- */
+  var band = document.getElementById("wormwire");
+  if (band && "IntersectionObserver" in window) {
+    new IntersectionObserver(function (es) {
+      band.classList.toggle("on", es[0].isIntersecting);
+    }, { threshold: 0.25 }).observe(band);
+  }
 })();
 </script>
 
+<script type="module" src="engine/hero.js?v=3"></script>
 </body>
 </html>

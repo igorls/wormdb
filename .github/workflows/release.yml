@@ -100,21 +100,24 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - name: TEMPORARY find the hanging test on macOS
+      - name: TEMPORARY unit tests on macOS, with samples of a hang
         if: runner.os == 'macOS'
         timeout-minutes: 12
         run: |
-          zig build test ${{ matrix.target }} -Dcrypto-backend=std > build.log 2>&1 &
-          for i in $(seq 40); do sleep 5; pgrep -x test >/dev/null && break; done
-          sleep 60
-          ps -axo pid,etime,%cpu,command | grep '[.]zig-cache' | cut -c1-200
-          for p in $(pgrep -x test); do sample $p 2 -file sample-$p.txt >/dev/null 2>&1; echo "=== $p"; grep -v '^ *$' sample-$p.txt | head -150; done
-          exe=$(ps -axo command | grep '[.]zig-cache/o/.*/test' | head -1 | cut -d' ' -f1)
-          pkill -x test; sleep 1; tail -20 build.log
-          (perl -e 'alarm 60; exec @ARGV' "$exe" 2>&1 || true) | tail -15
-          exit 1
+          zig build test ${{ matrix.target }} -Dcrypto-backend=std > build.log 2>&1 & build=$!
+          for i in $(seq 60); do kill -0 $build 2>/dev/null || break; sleep 5; done
+          if kill -0 $build 2>/dev/null; then
+            for p in $(pgrep -x test); do sample $p 2 -file sample-$p.txt >/dev/null 2>&1; echo "=== $p"; sed -n '/Call graph/,/Sort by/p' sample-$p.txt | head -120; done
+            exe=$(ps -axo command | grep '[.]zig-cache/o/.*/test' | head -1 | cut -d' ' -f1)
+            pkill -x test; sleep 1
+            (perl -e 'alarm 90; exec @ARGV' "$exe" 2>&1 || true) | tail -12
+            exit 1
+          fi
+          wait $build || { tail -60 build.log; exit 1; }
 
       - name: Unit tests
+        if: runner.os != 'macOS'
+        timeout-minutes: 15
         run: zig build test ${{ matrix.target }} -Dcrypto-backend=std
 
       - name: Build

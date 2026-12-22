@@ -794,6 +794,20 @@ fn socketWindowsBefore(comptime reading: bool, event_slot: *?std.os.windows.HAND
 
 /// POSIX readiness wait before a single-reader socket read. Never extend the
 /// absolute deadline on EINTR or when the peer drips another byte.
+/// Darwin ignores MSG_DONTWAIT when it sends on a stream socket and blocks instead, so a
+/// write deadline only holds there if the descriptor itself is nonblocking.
+const nonblocking_sends = builtin.os.tag.isDarwin();
+
+/// A deadline for waits that have none.
+const no_deadline_ns: i128 = std.math.maxInt(i64);
+
+fn setNonblocking(handle: std.posix.fd_t) !void {
+    const flags = std.c.fcntl(handle, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return error.Unexpected;
+    const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(handle, std.posix.F.SETFL, flags | nonblock) < 0) return error.Unexpected;
+}
+
 fn waitReadable(handle: std.posix.fd_t, deadline_ns: i128) !void {
     while (true) {
         const remaining = deadline_ns - nowNs();
@@ -965,6 +979,9 @@ pub const net = if (wasm_target) struct {} else struct {
         write_timeout_ms: usize = 0,
         afd_read_event: AfdEvent = default_afd_event,
         afd_write_event: AfdEvent = default_afd_event,
+        /// The first write with a deadline sets this, on targets where only a nonblocking
+        /// descriptor can honor one. Only writers use it; reads handle both modes.
+        nonblocking: bool = false,
 
         pub fn beginRead(self: *Stream, timeout_ms: usize, allow_idle: bool) void {
             self.read_timeout_ms = timeout_ms;
@@ -979,15 +996,15 @@ pub const net = if (wasm_target) struct {} else struct {
             const n = if (deadline) |d| blk: {
                 if (builtin.os.tag == .windows) break :blk try socketWindowsBefore(true, &self.afd_read_event, handle, buf, d);
                 try waitReadable(handle, d);
-                break :blk try self.readAvailable(buf);
-            } else try self.readAvailable(buf);
+                break :blk try self.readAvailable(buf, d);
+            } else try self.readAvailable(buf, no_deadline_ns);
             if (n > 0 and self.read_deadline_ns == null and self.read_timeout_ms > 0) {
                 self.read_deadline_ns = nowNs() + @as(i128, self.read_timeout_ms) * 1_000_000;
             }
             return n;
         }
 
-        fn readAvailable(self: *Stream, buf: []u8) !usize {
+        fn readAvailable(self: *Stream, buf: []u8, deadline_ns: i128) !usize {
             const handle = self.inner.socket.handle;
             if (builtin.os.tag == .windows) {
                 // Winsock SOCKETs are not CRT file descriptors, so the POSIX
@@ -1006,7 +1023,15 @@ pub const net = if (wasm_target) struct {} else struct {
             // target without sockets.
             if (comptime narrow_atomics) return error.UnsupportedOnWasm;
             // POSIX: raw read(2) on the socket fd.
-            return std.posix.read(handle, buf);
+            while (true) {
+                return std.posix.read(handle, buf) catch |err| {
+                    if (comptime !nonblocking_sends) return err;
+                    if (err != error.WouldBlock) return err;
+                    // A writer made the descriptor nonblocking. Readers still wait for data.
+                    try waitReadable(handle, deadline_ns);
+                    continue;
+                };
+            }
         }
 
         pub fn writeAll(self: *Stream, data: []const u8) !void {
@@ -1043,6 +1068,12 @@ pub const net = if (wasm_target) struct {} else struct {
                 return;
             }
             const send_flags: u32 = std.posix.MSG.DONTWAIT | (if (builtin.os.tag == .linux) std.posix.MSG.NOSIGNAL else 0);
+            if (comptime nonblocking_sends) {
+                if (self.write_timeout_ms > 0 and !self.nonblocking) {
+                    try setNonblocking(handle);
+                    self.nonblocking = true;
+                }
+            }
             var deadline_opt: ?i128 = null;
             var written: usize = 0;
             while (written < data.len) {
@@ -1062,6 +1093,10 @@ pub const net = if (wasm_target) struct {} else struct {
                                     break :blk fresh;
                                 };
                                 try waitWritable(handle, d);
+                                continue;
+                            }
+                            if (self.nonblocking) {
+                                try waitWritable(handle, no_deadline_ns);
                                 continue;
                             }
                             return error.WouldBlock;

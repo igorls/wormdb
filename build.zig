@@ -1,5 +1,9 @@
 const std = @import("std");
 
+/// The release version, shown by `wormdb --version`. The release workflow refuses
+/// a tag that does not match it.
+const version = "0.3.0";
+
 /// Link platform crypto/system libraries into a module, branching on target OS.
 ///
 /// libsodium is an OPTIONAL accelerator (meshguard#102): it is linked only when
@@ -124,6 +128,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
     build_options.addOption(bool, "quic", enable_quic);
     // Consumed by the embedded meshguard source (tunnel.zig/main.zig) so it picks
     // the same backend linkCrypto wires for. Shared with the wormdb module too.

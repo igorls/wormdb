@@ -124,6 +124,9 @@ fn parseArgs(args: []const []const u8) !Args {
         } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
             try printHelp();
             std.process.exit(0);
+        } else if (std.mem.eql(u8, args[i], "--version") or std.mem.eql(u8, args[i], "-V")) {
+            try printVersion();
+            std.process.exit(0);
         } else {
             std.log.err("Unknown argument: {s}", .{args[i]});
             return error.InvalidArgs;
@@ -325,7 +328,7 @@ fn runServer(allocator: std.mem.Allocator, args: Args) !void {
         });
     }
 
-    std.log.info("WormDB starting on port {d}", .{cfg.server.port});
+    std.log.info("WormDB {s} starting on port {d}", .{ wormdb.build_options.version, cfg.server.port });
     std.log.info("Data directory: {s}", .{cfg.data});
     std.log.info("Persistence: {s}", .{@tagName(cfg.store.persistence)});
     if (cfg.cluster.name) |name| {
@@ -416,8 +419,27 @@ fn checkLegacyPath(allocator: std.mem.Allocator, previous: []const u8, desired: 
         else => return err,
     };
     legacy.close(io);
+    if (isSameFile(allocator, old_path, new_path)) return;
     std.log.err("legacy storage exists at {s}; migrate it to {s} or set store.{s} to its absolute path before starting", .{ old_path, new_path, setting });
     return migration_error;
+}
+
+/// Whether two paths lead to one file. A symbolic link gives a file a second name:
+/// on macOS, /var is /private/var. A path that does not exist matches nothing.
+fn isSameFile(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    const real_a = wormdb.core.compat.Dir.realPathAlloc(cwd, allocator, a) catch return false;
+    defer allocator.free(real_a);
+    const real_b = wormdb.core.compat.Dir.realPathAlloc(cwd, allocator, b) catch return false;
+    defer allocator.free(real_b);
+    return std.mem.eql(u8, real_a, real_b);
+}
+
+fn printVersion() !void {
+    try std.Io.File.stdout().writeStreamingAll(
+        std.Io.Threaded.global_single_threaded.io(),
+        "wormdb " ++ wormdb.build_options.version ++ "\n",
+    );
 }
 
 fn printHelp() !void {
@@ -450,6 +472,7 @@ fn printHelp() !void {
         \\  --cluster-open            Acknowledge running cluster replication OPEN
         \\                            (unauthenticated). Required to start a cluster
         \\                            without org_trust configured.
+        \\  --version, -V             Show the version
         \\  --help, -h                Show this help
         \\
         \\Examples:
@@ -532,4 +555,23 @@ test "backend and argument validation rejects unsupported choices" {
     for ([_][]const u8{ "--config", "--port", "--bind", "--backend", "--data" }) |flag| {
         try std.testing.expectError(error.InvalidArgs, parseArgs(&.{ "wormdb", flag }));
     }
+}
+
+test "storage reached through a symbolic link is not legacy storage" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest; // links need extra rights
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/wormdb.snapshot", .data = "x" });
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+
+    const root = try wormdb.core.compat.Dir.realPathAlloc(tmp.dir, a, ".");
+    const real = try std.fs.path.join(a, &.{ root, "real", "wormdb.snapshot" });
+    const linked = try std.fs.path.join(a, &.{ root, "link", "wormdb.snapshot" });
+    try checkLegacyPath(a, real, linked, "snapshot_path", error.LegacySnapshotPath);
+    try std.testing.expect(!isSameFile(a, real, try std.fs.path.join(a, &.{ root, "missing" })));
 }

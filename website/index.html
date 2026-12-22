@@ -801,11 +801,12 @@ td { color: var(--ink-2); }
 .step-copy p { color: var(--muted); font-size: 15.5px; }
 .step-copy p:last-child { margin-bottom: 0; }
 .step .code-tabs { box-shadow: none; }
+.step [data-tabs] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .out { margin: 0; padding: 12px 18px 16px; border-top: 1px dashed var(--code-line); font: 400 13px/1.7 var(--mono); color: var(--code-muted); }
 .out span { display: block; }
 .out .o-ok { color: var(--c-str); }
 .out .o-err { color: var(--c-err); }
-.next { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+.next { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
 .next a { display: block; padding: 18px 20px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); text-decoration: none; transition: border-color .2s; }
 .next a:hover { border-color: var(--seal-line); }
 .next b { display: block; font-weight: 600; margin-bottom: 4px; }
@@ -1628,25 +1629,56 @@ ex.<span class="f">wormdb_append_log_verify</span>(db, log.ptr, log.len, report)
   <div class="wrap">
     <div class="head">
       <p class="kicker">Quick start</p>
-      <h2 id="start-title">From clone to a write-once record in a few minutes.</h2>
-      <p class="reqs">You need <code>Git</code> <code>Zig 0.17.0</code> and <code>Bun</code> for the client examples.</p>
+      <h2 id="start-title">From download to a write-once record in a few minutes.</h2>
+      <p class="reqs">The server needs nothing else. You need <code>Git</code> and <code>Bun</code> for the client examples.</p>
     </div>
 
     <div class="steps">
       <article class="step">
         <div class="step-copy">
-          <h3>Build and start the server</h3>
-          <p>The build uses Zig's <code>std.crypto</code> backend, so it needs no libsodium, and fetches only the MeshGuard submodule.</p>
-          <p>The local configuration listens on <b>127.0.0.1:6389</b>, stores data in <code>./data</code>, and turns off authentication and the browser gateway. Keep it on your own machine. On Windows, start <code>.\zig-out\bin\wormdb.exe</code>.</p>
+          <h3>Download and start the server</h3>
+          <p>Each archive holds the server, the <code>wormdb-sst</code> tool, the C library, and a local configuration.</p>
+          <p>That configuration listens on <b>127.0.0.1:6389</b>, stores data in <code>./data</code>, and turns off authentication and the browser gateway. Keep it on your own machine.</p>
         </div>
-        <div class="code-tabs">
+        <div class="code-tabs" data-tabs data-label="Ways to get the server">
+          <div class="tablist">
+            <button class="tab" type="button">Linux</button>
+            <button class="tab" type="button">Windows</button>
+            <button class="tab" type="button">macOS</button>
+            <button class="tab" type="button">Source</button>
+          </div>
           <div class="panel">
-            <div class="panel-head"><span class="file">terminal</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+            <div class="panel-head"><span class="file">terminal</span><span class="panel-title">Linux</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>curl -LO https://github.com/igorls/wormdb/releases/latest/download/wormdb-linux-x86_64.tar.gz
+tar -xzf wormdb-linux-x86_64.tar.gz
+cd wormdb-linux-x86_64
+./wormdb --config local.json</code></pre>
+            <p class="panel-note">Needs glibc 2.28 or newer and a CPU with AVX2. On ARM, use <code>wormdb-linux-aarch64</code>.</p>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><span class="panel-title">Windows</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>curl.exe -LO https://github.com/igorls/wormdb/releases/latest/download/wormdb-windows-x86_64.zip
+tar -xf wormdb-windows-x86_64.zip
+cd wormdb-windows-x86_64
+.\wormdb.exe --config local.json</code></pre>
+            <p class="panel-note">For PowerShell. Needs Windows 10 or newer and a CPU with AVX2.</p>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><span class="panel-title">macOS</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><code>curl -LO https://github.com/igorls/wormdb/releases/latest/download/wormdb-macos-aarch64.tar.gz
+tar -xzf wormdb-macos-aarch64.tar.gz
+cd wormdb-macos-aarch64
+./wormdb --config local.json</code></pre>
+            <p class="panel-note">For Apple silicon with macOS 13 or newer. On Intel, use <code>wormdb-macos-x86_64</code>. The programs are not code-signed, and macOS blocks them if a browser downloads them.</p>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="file">terminal</span><span class="panel-title">Source</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
 <pre><code>git clone https://github.com/igorls/wormdb.git
 cd wormdb
 git submodule update --init deps/meshguard
 zig build -Doptimize=ReleaseSmall -Dcrypto-backend=std
 ./zig-out/bin/wormdb --config examples/local.json</code></pre>
+            <p class="panel-note">Needs Git and Zig 0.17.0.</p>
           </div>
         </div>
       </article>
@@ -1654,13 +1686,15 @@ zig build -Doptimize=ReleaseSmall -Dcrypto-backend=std
       <article class="step">
         <div class="step-copy">
           <h3>Write an immutable record</h3>
-          <p>In another terminal, from the repository root, write a WORM key and read it back. Then try to change or delete it.</p>
+          <p>In another terminal, clone the repository for its example client. Write a WORM key and read it back. Then try to change or delete it.</p>
           <p>Both rejected commands exit with a nonzero status. Use a fresh key if you repeat the example, or leave out <code>--worm</code> to create a mutable key.</p>
         </div>
         <div class="code-tabs">
           <div class="panel">
             <div class="panel-head"><span class="file">terminal</span><button class="copy" type="button" data-copy><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button></div>
-<pre><code>bun run apps/bun/src/bin/client.ts SET audit:001 ready --worm
+<pre><code>git clone https://github.com/igorls/wormdb.git
+cd wormdb
+bun run apps/bun/src/bin/client.ts SET audit:001 ready --worm
 bun run apps/bun/src/bin/client.ts GET audit:001
 bun run apps/bun/src/bin/client.ts SET audit:001 changed
 bun run apps/bun/src/bin/client.ts DEL audit:001</code></pre>
@@ -1689,9 +1723,10 @@ bun run apps/bun/src/bin/client.ts STATUS</code></pre>
     </div>
 
     <div class="next">
+      <a href="https://github.com/igorls/wormdb/releases/latest"><b>Latest release</b><span>Release notes, checksums, and every archive.</span></a>
       <a href="https://github.com/igorls/wormdb/blob/main/docs/getting-started/quick-start.md"><b>Full quick start</b><span>Including the Bun client in code.</span></a>
       <a href="https://github.com/igorls/wormdb/blob/main/docs/index.md"><b>Documentation</b><span>Protocol, storage, proofs, and operations.</span></a>
-      <a href="https://github.com/igorls/wormdb/blob/main/examples/local.json"><b>Local config</b><span>The <code>examples/local.json</code> this guide uses.</span></a>
+      <a href="https://github.com/igorls/wormdb/blob/main/examples/local.json"><b>Local config</b><span>The <code>local.json</code> this guide uses.</span></a>
     </div>
   </div>
 </section>
@@ -1713,7 +1748,7 @@ bun run apps/bun/src/bin/client.ts STATUS</code></pre>
         <li><b>No TLS on raw WormWire</b>Put the TCP listener behind a private network or a TLS tunnel, and configure token keys before you expose it.</li>
         <li><b>Acknowledged before fsync</b>In <code>full</code> mode a write is acknowledged once it's queued for the WAL writer. A crash can lose the latest unflushed batch.</li>
         <li><b>No quorum</b>Local commits are authoritative. There are no cross-node transactions and no split-brain protection.</li>
-        <li><b>Build from source</b>No binary release has been published yet. Docker images and QUIC builds need their own validation.</li>
+        <li><b>Unsigned downloads</b>The released programs aren't code-signed, so check them against <code>SHA256SUMS</code>. Docker images and QUIC builds need their own validation.</li>
       </ul>
     </div>
   </div>

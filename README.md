@@ -54,9 +54,49 @@ Swift, Kotlin, or WebAssembly application.
 
 ## Quick start
 
-You need **Git**, **Zig 0.17.0**, and **Bun** for the client examples.
+### 1. Download and start the server
 
-### 1. Build and start the server
+Linux and macOS, with the archive for your machine from the table below:
+
+```sh
+curl -LO https://github.com/igorls/wormdb/releases/latest/download/wormdb-linux-x86_64.tar.gz
+tar -xzf wormdb-linux-x86_64.tar.gz
+cd wormdb-linux-x86_64
+./wormdb --config local.json
+```
+
+Windows, in PowerShell:
+
+```powershell
+curl.exe -LO https://github.com/igorls/wormdb/releases/latest/download/wormdb-windows-x86_64.zip
+tar -xf wormdb-windows-x86_64.zip
+cd wormdb-windows-x86_64
+.\wormdb.exe --config local.json
+```
+
+| Archive | Runs on |
+| --- | --- |
+| `wormdb-linux-x86_64.tar.gz` | glibc 2.28 or newer (Debian 10, RHEL 8), CPU with AVX2 |
+| `wormdb-linux-aarch64.tar.gz` | glibc 2.28 or newer |
+| `wormdb-windows-x86_64.zip` | Windows 10 or newer, CPU with AVX2 |
+| `wormdb-macos-aarch64.tar.gz` | macOS 13 or newer, Apple silicon |
+| `wormdb-macos-x86_64.tar.gz` | macOS 13 or newer, Intel |
+
+AVX2 is in Intel processors since 2013 and AMD processors since 2015. For an older
+CPU or a system with musl, such as Alpine, [build from source](#build-from-source).
+macOS blocks the program if a browser downloaded it, because it is not notarized;
+`curl` avoids that. Each [release](https://github.com/igorls/wormdb/releases)
+also has a `SHA256SUMS` file.
+
+The archive holds the server, the `wormdb-sst` segment builder, the embedding
+library with its C header, and `local.json`. That
+[local configuration](examples/local.json) listens on **127.0.0.1:6389**, stores
+data in `./data`, and turns off authentication and the browser gateway. Keep it on
+your own machine.
+
+#### Build from source
+
+You need **Git** and **Zig 0.17.0**.
 
 ```sh
 git clone https://github.com/igorls/wormdb.git
@@ -68,16 +108,13 @@ zig build -Doptimize=ReleaseSmall -Dcrypto-backend=std
 
 On Windows, start `.\zig-out\bin\wormdb.exe` instead. The build uses Zig's
 `std.crypto` backend, so it needs no libsodium, and it fetches only the MeshGuard
-submodule. It also produces the `wormdb-sst` segment builder and the embedding
-library (`libwormdb_ffi`, or `wormdb_ffi.dll` on Windows) in `zig-out/`.
-
-The [local configuration](examples/local.json) listens on **127.0.0.1:6389**,
-stores data in `./data`, and turns off authentication and the browser gateway.
-Keep it on your own machine.
+submodule. Zig tunes the program for the CPU it runs on; add `-Dcpu=baseline` to
+use the result on other machines.
 
 ### 2. Write and read an immutable record
 
-In another terminal, from the repository root:
+The example client needs [Bun](https://bun.sh) and a clone of this repository. In
+another terminal, from the repository root:
 
 ```sh
 bun run apps/bun/src/bin/client.ts SET audit:001 ready --worm
@@ -421,9 +458,9 @@ See the [FFI guide](ffi/README.md).
 | wasm32-wasi | FFI module | No | In memory, single-threaded |
 
 CI runs the test suite on Linux and Windows. The
-[release workflow](.github/workflows/release.yml) builds the five native targets
-from a version tag, packaging `wormdb`, `wormdb-sst`, `libwormdb_ffi`, and
-`wormdb.h` with SHA-256 checksums.
+[release workflow](.github/workflows/release.yml) runs it on all five native
+targets, then unpacks each archive and tests the server and library inside it.
+Release archives use `std.crypto` on every platform.
 
 | Build option | Effect |
 | --- | --- |
@@ -486,8 +523,8 @@ Run `wormdb --help` for the full list, and see the [CLI reference](docs/referenc
   joining peers receive full state rather than a delta.
 - **Observability.** Metrics come from `STATUS` as text. There is no Prometheus
   endpoint or structured logging yet, and configuration changes need a restart.
-- **Distribution.** No binary release has been published yet, so build from
-  source. Docker images and QUIC builds need their own validation.
+- **Distribution.** Release archives are not code-signed. Docker images and QUIC
+  builds need their own validation.
 
 See [SECURITY.md](SECURITY.md) for deployment boundaries and private vulnerability
 reporting, and [production readiness](docs/PRODUCTION_READINESS.md) for the gap list.

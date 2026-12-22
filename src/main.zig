@@ -124,6 +124,9 @@ fn parseArgs(args: []const []const u8) !Args {
         } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
             try printHelp();
             std.process.exit(0);
+        } else if (std.mem.eql(u8, args[i], "--version") or std.mem.eql(u8, args[i], "-V")) {
+            try printVersion();
+            std.process.exit(0);
         } else {
             std.log.err("Unknown argument: {s}", .{args[i]});
             return error.InvalidArgs;
@@ -325,7 +328,7 @@ fn runServer(allocator: std.mem.Allocator, args: Args) !void {
         });
     }
 
-    std.log.info("WormDB starting on port {d}", .{cfg.server.port});
+    std.log.info("WormDB {s} starting on port {d}", .{ wormdb.build_options.version, cfg.server.port });
     std.log.info("Data directory: {s}", .{cfg.data});
     std.log.info("Persistence: {s}", .{@tagName(cfg.store.persistence)});
     if (cfg.cluster.name) |name| {
@@ -420,6 +423,13 @@ fn checkLegacyPath(allocator: std.mem.Allocator, previous: []const u8, desired: 
     return migration_error;
 }
 
+fn printVersion() !void {
+    try std.Io.File.stdout().writeStreamingAll(
+        std.Io.Threaded.global_single_threaded.io(),
+        "wormdb " ++ wormdb.build_options.version ++ "\n",
+    );
+}
+
 fn printHelp() !void {
     try std.Io.File.stdout().writeStreamingAll(std.Io.Threaded.global_single_threaded.io(),
         \\WormDB - Distributed Key-Value Store with WORM and Event Streaming
@@ -450,6 +460,7 @@ fn printHelp() !void {
         \\  --cluster-open            Acknowledge running cluster replication OPEN
         \\                            (unauthenticated). Required to start a cluster
         \\                            without org_trust configured.
+        \\  --version, -V             Show the version
         \\  --help, -h                Show this help
         \\
         \\Examples:

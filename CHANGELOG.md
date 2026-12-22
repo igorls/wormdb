@@ -10,7 +10,7 @@ This is the first tagged release, and the first you can download instead of buil
 
 ### Try it
 
-Unpack the archive for your system and start the server:
+Unpack the archive for your system and start the server. On Linux:
 
 ```sh
 curl -LO https://github.com/igorls/wormdb/releases/download/v0.3.0/wormdb-linux-x86_64.tar.gz
@@ -18,6 +18,17 @@ tar -xzf wormdb-linux-x86_64.tar.gz
 cd wormdb-linux-x86_64
 ./wormdb --config local.json
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+curl.exe -LO https://github.com/igorls/wormdb/releases/download/v0.3.0/wormdb-windows-x86_64.zip
+tar -xf wormdb-windows-x86_64.zip
+cd wormdb-windows-x86_64
+.\wormdb.exe --config local.json
+```
+
+On a Mac, use the Linux commands with the macOS archive from the table below.
 
 The example client needs [Bun](https://bun.sh) and a clone of the repository. Below, `client` stands for `bun run apps/bun/src/bin/client.ts`.
 
@@ -54,7 +65,7 @@ $ client EXEC append_log_claim jobs resize-images worker-b lease_ms=60000
 
 **More than 50 built-in procedures.** They run inside the server, next to the data. Add your own in Zig.
 
-**Live events.** Subscribe to a prefix and changes that are published there arrive on the same connection. Browsers connect over WebSocket.
+**Live events.** Subscribe to a prefix, and everything published under it arrives on the same connection. Browsers connect over WebSocket.
 
 **Embed it.** Every archive includes a C library and its header. The source adds wrappers for Swift and Android, and a WebAssembly build for the browser.
 

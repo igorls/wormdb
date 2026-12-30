@@ -39,6 +39,21 @@ const MAX_APPEND_ATTEMPTS: usize = 64;
 /// Sanity bound on prefixes per grant (canonical bytes stay small).
 const MAX_PREFIXES: usize = 64;
 
+/// Authorization target for every trust-log procedure: the granting org's
+/// append-log event-key prefix (`proof:append-log:v1:<sha256("trust:<from_org>") hex>:`).
+/// Matches `append_log.zig`'s capability model: `trust_grant` and `trust_revoke`
+/// require a `set` prefix capability and `trust_fold` requires a `get` prefix
+/// capability on either the org's event prefix or `"proof:append-log:v1:"`.
+fn requireTrustLog(
+    ctx: *Ctx,
+    arena: std.mem.Allocator,
+    log_id: []const u8,
+    access: Ctx.NamespaceAccess,
+) !void {
+    const prefix = try append_log.eventKeyPrefix(arena, log_id);
+    try ctx.requirePrefix(prefix, access);
+}
+
 // ╔═══════════════════════════════════════════════╗
 // ║  EXEC: trust_grant                             ║
 // ╚═══════════════════════════════════════════════╝
@@ -58,6 +73,9 @@ pub fn grantExecute(ctx: *Ctx) anyerror!Ctx.Result {
     var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    const log_id = try trust_log.logIdForOrg(arena, from_org);
+    try requireTrustLog(ctx, arena, log_id, .write);
 
     const cap_bits = parseCapsCsv(arena, caps_arg) catch
         return ctx.err("trust_grant: caps must be a csv of read|write|append");
@@ -102,7 +120,6 @@ pub fn grantExecute(ctx: *Ctx) anyerror!Ctx.Result {
     };
 
     const payload = try grantPayload(arena, from_arg, to_arg, cap_bits, prefixes, expires_at_ms, granted_at_ms, sig);
-    const log_id = try trust_log.logIdForOrg(arena, from_org);
     const result = appendWithRetry(arena, ctx.store, log_id, payload) catch
         return ctx.err("trust_grant: append failed");
 
@@ -131,6 +148,13 @@ pub fn revokeExecute(ctx: *Ctx) anyerror!Ctx.Result {
         return ctx.err("trust_revoke: invalid to_org (need 64 hex chars)");
     if (grant_seq == 0) return ctx.err(usage);
 
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const log_id = try trust_log.logIdForOrg(arena, from_org);
+    try requireTrustLog(ctx, arena, log_id, .write);
+
     var revoked_at_ms: u64 = ctx.timestamp();
     var key_material: ?KeyMaterial = null;
     var i: usize = 3;
@@ -149,12 +173,7 @@ pub fn revokeExecute(ctx: *Ctx) anyerror!Ctx.Result {
     const km = key_material orelse
         return ctx.err("trust_revoke: pass exactly one of sk= or sig=");
 
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
     // The referenced grant must exist on the log and match (from, to).
-    const log_id = try trust_log.logIdForOrg(arena, from_org);
     const loaded = trust_log.loadTrustEvents(arena, ctx.store, log_id) catch
         return ctx.err("trust_revoke: log scan failed");
     var found = false;
@@ -205,6 +224,13 @@ pub fn foldExecute(ctx: *Ctx) anyerror!Ctx.Result {
     const from_org = trust_log.parseOrgHex(from_arg) orelse
         return ctx.err("trust_fold: invalid from_org (need 64 hex chars)");
 
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const log_id = try trust_log.logIdForOrg(arena, from_org);
+    try requireTrustLog(ctx, arena, log_id, .read);
+
     var to_filter: ?[32]u8 = null;
     var at_ms: u64 = ctx.timestamp();
     var i: usize = 1;
@@ -221,11 +247,6 @@ pub fn foldExecute(ctx: *Ctx) anyerror!Ctx.Result {
         }
     }
 
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const log_id = try trust_log.logIdForOrg(arena, from_org);
     const loaded = trust_log.loadTrustEvents(arena, ctx.store, log_id) catch
         return ctx.err("trust_fold: log scan failed");
     const fold = try trust_log.foldTrust(arena, from_org, loaded.events, at_ms);
@@ -480,11 +501,24 @@ fn appendJsonString(list: *std.ArrayListUnmanaged(u8), allocator: std.mem.Alloca
 
 const testing = std.testing;
 const Response = @import("../core/types.zig").Response;
+const auth = @import("../server/auth.zig");
 const org_trust = @import("../cluster/org_trust.zig");
 const Org = org_trust.Org;
 
 fn runProc(store: *Store, func: *const fn (*Ctx) anyerror!Response, args: []const []const u8, allocator: std.mem.Allocator) !Response {
     var ctx = Ctx.init(store, args, allocator, null, null, null, null);
+    defer ctx.deinit();
+    return try func(&ctx);
+}
+
+fn runProcWithAuth(
+    store: *Store,
+    func: *const fn (*Ctx) anyerror!Response,
+    args: []const []const u8,
+    allocator: std.mem.Allocator,
+    auth_context: auth.AuthContext,
+) !Response {
+    var ctx = Ctx.initWithAuth(store, args, allocator, auth_context, null, null, null, null);
     defer ctx.deinit();
     return try func(&ctx);
 }
@@ -663,4 +697,168 @@ test "dynamic authorization: delegated org allowed, denied after revoke via gene
     try testing.expect(std.mem.containsAtLeast(u8, revoked.value.?, 1, "\"revoked\":true"));
 
     try testing.expect(!dyn.authorized(delegated, "mem:acme:doc:1", org_trust.CAP_WRITE));
+}
+
+test "trust EXEC SCT enforcement: prefix capabilities required under enforce mode" {
+    var store = try Store.init(testing.allocator, Config{ .persistence = .none });
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const org_a = Org.generateOrgKeyPair();
+    const org_other = Org.generateOrgKeyPair();
+    const org_b: [32]u8 = @splat(0x22);
+    const a_pub = org_a.public_key.toBytes();
+    const other_pub = org_other.public_key.toBytes();
+    const a_hex = try hexOf(allocator, &a_pub);
+    const other_hex = try hexOf(allocator, &other_pub);
+    const b_hex = try hexOf(allocator, &org_b);
+    const sk_a = try std.fmt.allocPrint(allocator, "sk={s}", .{try hexOf(allocator, &org_a.secret_key.toBytes())});
+    const sk_other = try std.fmt.allocPrint(allocator, "sk={s}", .{try hexOf(allocator, &org_other.secret_key.toBytes())});
+
+    // Token scoped only to tenant:a: plus exec:* must be denied on all trust_log procedures.
+    const unrelated_caps = [_]auth.Capability{
+        .{ .op = .get, .match_type = .prefix, .pattern = "tenant:a:" },
+        .{ .op = .set, .match_type = .prefix, .pattern = "tenant:a:" },
+        .{ .op = .exec, .match_type = .wildcard, .pattern = "" },
+    };
+    const unrelated_state = auth.TokenState{
+        .subject = "tenant-a",
+        .iat = 0,
+        .exp = 0,
+        .jti = 1,
+        .capabilities = &unrelated_caps,
+    };
+
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, grantExecute, &.{ a_hex, b_hex, "write", "mem:acme:", sk_a }, allocator, .{ .enforce = &unrelated_state }),
+    );
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, foldExecute, &.{a_hex}, allocator, .{ .enforce = &unrelated_state }),
+    );
+    // Even for a nonexistent grant_seq, revoke must fail with PermissionDenied before loadTrustEvents.
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, revokeExecute, &.{ a_hex, b_hex, "99", sk_a }, allocator, .{ .enforce = &unrelated_state }),
+    );
+
+    // Anonymous caller under enforce mode is also denied.
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, foldExecute, &.{a_hex}, allocator, .{ .enforce = null }),
+    );
+
+    // Global proof:append-log:v1: read-only token may fold, but cannot grant or revoke.
+    const read_only_caps = [_]auth.Capability{
+        .{ .op = .get, .match_type = .prefix, .pattern = "proof:append-log:v1:" },
+        .{ .op = .exec, .match_type = .wildcard, .pattern = "" },
+    };
+    const read_only_state = auth.TokenState{
+        .subject = "reader",
+        .iat = 0,
+        .exp = 0,
+        .jti = 2,
+        .capabilities = &read_only_caps,
+    };
+    const empty_fold = try runProcWithAuth(&store, foldExecute, &.{a_hex}, allocator, .{ .enforce = &read_only_state });
+    try testing.expect(std.mem.containsAtLeast(u8, empty_fold.value.?, 1, "\"capabilities\":[]"));
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, grantExecute, &.{ a_hex, b_hex, "write", "mem:acme:", sk_a }, allocator, .{ .enforce = &read_only_state }),
+    );
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, revokeExecute, &.{ a_hex, b_hex, "1", sk_a }, allocator, .{ .enforce = &read_only_state }),
+    );
+
+    // Global proof:append-log:v1: read+write token succeeds on grant, fold, and revoke.
+    const global_caps = [_]auth.Capability{
+        .{ .op = .get, .match_type = .prefix, .pattern = "proof:append-log:v1:" },
+        .{ .op = .set, .match_type = .prefix, .pattern = "proof:append-log:v1:" },
+        .{ .op = .exec, .match_type = .wildcard, .pattern = "" },
+    };
+    const global_state = auth.TokenState{
+        .subject = "global-log-admin",
+        .iat = 0,
+        .exp = 0,
+        .jti = 3,
+        .capabilities = &global_caps,
+    };
+    const g1 = try runProcWithAuth(
+        &store,
+        grantExecute,
+        &.{ a_hex, b_hex, "read", "mem:acme:", sk_a },
+        allocator,
+        .{ .enforce = &global_state },
+    );
+    const seq1 = extractJsonU64(g1.value.?, "grant_seq").?;
+    const f1 = try runProcWithAuth(&store, foldExecute, &.{a_hex}, allocator, .{ .enforce = &global_state });
+    try testing.expect(std.mem.containsAtLeast(u8, f1.value.?, 1, b_hex));
+
+    var seq1_buf: [20]u8 = undefined;
+    const seq1_arg = try std.fmt.bufPrint(&seq1_buf, "{d}", .{seq1});
+    const r1 = try runProcWithAuth(
+        &store,
+        revokeExecute,
+        &.{ a_hex, b_hex, seq1_arg, sk_a },
+        allocator,
+        .{ .enforce = &global_state },
+    );
+    try testing.expect(std.mem.containsAtLeast(u8, r1.value.?, 1, "\"revoked\":true"));
+
+    // Org-specific eventKeyPrefix token succeeds for org_a's log, but is denied for org_other's log.
+    const log_id_a = try trust_log.logIdForOrg(allocator, a_pub);
+    const prefix_a = try append_log.eventKeyPrefix(allocator, log_id_a);
+    const org_a_caps = [_]auth.Capability{
+        .{ .op = .get, .match_type = .prefix, .pattern = prefix_a },
+        .{ .op = .set, .match_type = .prefix, .pattern = prefix_a },
+        .{ .op = .exec, .match_type = .wildcard, .pattern = "" },
+    };
+    const org_a_state = auth.TokenState{
+        .subject = "org-a-owner",
+        .iat = 0,
+        .exp = 0,
+        .jti = 4,
+        .capabilities = &org_a_caps,
+    };
+
+    const g2 = try runProcWithAuth(
+        &store,
+        grantExecute,
+        &.{ a_hex, b_hex, "write", "mem:acme:", sk_a },
+        allocator,
+        .{ .enforce = &org_a_state },
+    );
+    const seq2 = extractJsonU64(g2.value.?, "grant_seq").?;
+    const f2 = try runProcWithAuth(&store, foldExecute, &.{a_hex}, allocator, .{ .enforce = &org_a_state });
+    try testing.expect(std.mem.containsAtLeast(u8, f2.value.?, 1, "\"caps\":[\"write\"]"));
+
+    var seq2_buf: [20]u8 = undefined;
+    const seq2_arg = try std.fmt.bufPrint(&seq2_buf, "{d}", .{seq2});
+    const r2 = try runProcWithAuth(
+        &store,
+        revokeExecute,
+        &.{ a_hex, b_hex, seq2_arg, sk_a },
+        allocator,
+        .{ .enforce = &org_a_state },
+    );
+    try testing.expect(std.mem.containsAtLeast(u8, r2.value.?, 1, "\"revoked\":true"));
+
+    // Same org_a-scoped token must be denied when targeting org_other's trust log.
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, grantExecute, &.{ other_hex, b_hex, "write", "mem:acme:", sk_other }, allocator, .{ .enforce = &org_a_state }),
+    );
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, foldExecute, &.{other_hex}, allocator, .{ .enforce = &org_a_state }),
+    );
+    try testing.expectError(
+        error.PermissionDenied,
+        runProcWithAuth(&store, revokeExecute, &.{ other_hex, b_hex, "1", sk_other }, allocator, .{ .enforce = &org_a_state }),
+    );
 }

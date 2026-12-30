@@ -310,6 +310,15 @@ pub const QuicGateway = struct {
         }
     }
 
+    fn expireAuthState(gw: *QuicGateway, session_ctx: *SessionContext) void {
+        if (session_ctx.auth_state) |*state| {
+            if (state.isExpired()) {
+                auth.freeTokenState(gw.allocator, state);
+                session_ctx.auth_state = null;
+            }
+        }
+    }
+
     /// Process a single WormWire command from the stream.
     fn processCommand(
         gw: *QuicGateway,
@@ -318,6 +327,9 @@ pub const QuicGateway = struct {
         cmd_id_raw: u8,
         payload: []const u8,
     ) void {
+        // Revoke expired tokens mid-session before dispatching commands (mirrors gateway.zig/tcp.zig).
+        gw.expireAuthState(session_ctx);
+
         var arena = std.heap.ArenaAllocator.init(gw.allocator);
         defer arena.deinit();
         const arena_alloc = arena.allocator();
@@ -428,3 +440,51 @@ pub const QuicGateway = struct {
 /// Module-level gateway pointer for use in session callbacks.
 /// libwtf's session_callback doesn't pass user_context, so we need this.
 var global_gateway: ?*QuicGateway = null;
+
+test "QuicGateway.expireAuthState clears expired SCTs and preserves valid SCTs" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    var gw = QuicGateway.init(testing.allocator, &store, &bus, null, 0, "cert.pem", "key.pem");
+    const kp = auth.generateKeypair();
+    const pks = [_]auth.PublicKey{kp.public_key};
+    const caps = [_]auth.Capability{
+        .{ .op = .all, .match_type = .wildcard, .pattern = "" },
+    };
+
+    const now: u64 = @intCast(@divFloor(core.compat.nowMs(), 1000));
+
+    // Mint and parse a valid token (exp == now + 60), then verify expireAuthState preserves it.
+    const valid_tok = try auth.encode("alice", now, now + 60, 1, &caps, &kp.secret_key, testing.allocator);
+    defer testing.allocator.free(valid_tok);
+    const valid_state = try auth.verifyAndParse(valid_tok, &pks, testing.allocator, 3600);
+
+    var session_ctx = SessionContext{
+        .gateway = &gw,
+        .session = null,
+        .auth_state = valid_state,
+    };
+    defer if (session_ctx.auth_state) |*s| auth.freeTokenState(gw.allocator, s);
+
+    gw.expireAuthState(&session_ctx);
+    try testing.expect(session_ctx.auth_state != null);
+    try testing.expectEqualStrings("alice", session_ctx.auth_state.?.subject);
+
+    // Simulate clock reaching exp == now (boundary: expired).
+    session_ctx.auth_state.?.exp = now;
+    gw.expireAuthState(&session_ctx);
+    try testing.expect(session_ctx.auth_state == null);
+
+    // Re-authenticating with a fresh token after expiration must succeed without leaking.
+    const fresh_tok = try auth.encode("alice-refreshed", now, now + 60, 2, &caps, &kp.secret_key, testing.allocator);
+    defer testing.allocator.free(fresh_tok);
+    const fresh_state = try auth.verifyAndParse(fresh_tok, &pks, testing.allocator, 3600);
+    session_ctx.auth_state = fresh_state;
+
+    gw.expireAuthState(&session_ctx);
+    try testing.expect(session_ctx.auth_state != null);
+    try testing.expectEqualStrings("alice-refreshed", session_ctx.auth_state.?.subject);
+}

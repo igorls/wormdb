@@ -83,6 +83,15 @@ pub const ClusterStatus = struct {
     anti_entropy_mode: []const u8,
 };
 
+/// Maximum concurrent worker threads for `Cluster.scatterVsearch`.
+pub const SCATTER_MAX_WORKERS: usize = 16;
+/// Default bounded TCP connect timeout per peer on the scatter path (ms).
+pub const SCATTER_CONNECT_TIMEOUT_MS: u32 = 1_000;
+/// Default per-peer socket send/recv timeout cap on the scatter path (ms).
+pub const SCATTER_PEER_TIMEOUT_MS: u32 = 2_000;
+/// Default shared scatter deadline across all peer workers (ms).
+pub const SCATTER_DEADLINE_MS: u32 = 2_000;
+
 /// Parameters for a scatter-gather vector search (#67). Namespace/metric/
 /// mode travel as strings — they are forwarded verbatim as
 /// `vsearch_local_raw` args, whose parsing matches `vsearch` exactly.
@@ -95,6 +104,12 @@ pub const ScatterParams = struct {
     decay_tau_hours: f32,
     /// Bounded fan-out — at most this many alive peers are queried.
     max_peers: usize = 16,
+    /// Bounded TCP connect timeout per peer (ms).
+    connect_timeout_ms: u32 = SCATTER_CONNECT_TIMEOUT_MS,
+    /// Per-peer socket send/recv timeout cap (ms).
+    peer_timeout_ms: u32 = SCATTER_PEER_TIMEOUT_MS,
+    /// Shared scatter deadline across all peer workers (ms).
+    deadline_ms: u32 = SCATTER_DEADLINE_MS,
 };
 
 /// One remote candidate gathered from a peer's `vsearch_local_raw` reply.
@@ -910,15 +925,59 @@ pub const Cluster = struct {
 
     // ── Scatter-gather vector search (#67) ──
 
+    const ScatterSlot = struct {
+        payload: ?[]const u8 = null,
+    };
+
+    const ScatterWork = struct {
+        cluster: *Cluster,
+        targets: []const [4]u8,
+        slots: []ScatterSlot,
+        query_b64: []const u8,
+        params: ScatterParams,
+        deadline_ns: i128,
+        next_idx: std.atomic.Value(usize),
+    };
+
+    fn scatterWorkerRun(work: *ScatterWork) void {
+        while (true) {
+            const idx = work.next_idx.fetchAdd(1, .acq_rel);
+            if (idx >= work.targets.len) break;
+            const payload = work.cluster.queryPeerVsearchLocalRaw(
+                work.cluster.allocator,
+                work.targets[idx],
+                work.query_b64,
+                work.params,
+                work.deadline_ns,
+            ) catch continue;
+            work.slots[idx].payload = payload;
+        }
+    }
+
+    fn remainingScatterMs(deadline_ns: i128) ?u32 {
+        const rem_ns = deadline_ns - core.compat.nowNs();
+        if (rem_ns <= 0) return null;
+        // Ceiling division to milliseconds so a sub-millisecond budget never
+        // truncates to 0 (which POSIX SO_SNDTIMEO/SO_RCVTIMEO treat as infinite).
+        const rem_ms = @divTrunc(rem_ns + 999_999, 1_000_000);
+        return @intCast(@min(rem_ms, std.math.maxInt(u32)));
+    }
+
     /// Scatter a vector search to alive peers as `EXEC vsearch_local_raw`
     /// sub-queries over one-shot replication connections, and gather the
     /// per-peer top-K lists into a deduplicated global candidate set.
     ///
-    /// v1 queries peers SEQUENTIALLY (same shape as requestPeerPrefixRoot);
-    /// parallel fan-out is a later optimization. Each connection is bounded
-    /// by 2s send/receive timeouts (Linux; other platforms rely on the OS
-    /// defaults — clustering is Linux-only in practice), so worst case is
-    /// ~2s × peers, capped by `max_peers`.
+    /// Fans out concurrently across up to `min(targets.len, SCATTER_MAX_WORKERS)`
+    /// workers (falling back to the calling thread when `targets.len <= 1`, on
+    /// single-threaded builds, or if thread spawn fails). Each peer query
+    /// enforces a bounded TCP connect timeout and shares a scatter deadline so
+    /// one slow or unreachable peer cannot stall healthy peers or extend total
+    /// latency past `params.deadline_ms`.
+    ///
+    /// Workers allocate from `self.allocator` (thread-safe) and store payloads
+    /// in pre-allocated index-ordered slots; after joining, the coordinator
+    /// merges payloads sequentially in target index order, copying kept keys
+    /// into `allocator` and freeing all worker buffers.
     ///
     /// Per-peer failures (connect, timeout, error response, malformed JSON)
     /// are counted in `peers_failed` and never fail the whole scatter —
@@ -967,24 +1026,85 @@ pub const Cluster = struct {
             }
         }
 
+        if (targets.items.len == 0) {
+            return .{
+                .items = try allocator.alloc(ScatterItem, 0),
+                .peers_queried = 0,
+                .peers_failed = 0,
+            };
+        }
+
         // 3. Encode the query once: standard base64 of the raw f32 bytes
         //    (little-endian on every supported target).
         const query_bytes = std.mem.sliceAsBytes(query);
         const b64_len = std.base64.standard.Encoder.calcSize(query_bytes.len);
         const query_b64 = try allocator.alloc(u8, b64_len);
+        defer allocator.free(query_b64);
         _ = std.base64.standard.Encoder.encode(query_b64, query_bytes);
 
-        // 4. Sequential fan-out; merge with dedup-by-key keeping the max
-        //    score. Keys are globally replicated, so most collide — the
-        //    dedup is what turns N per-node top-Ks into one global top-K.
+        // 4. Bounded parallel fan-out with a shared scatter deadline.
+        //    Workers allocate exclusively from `self.allocator` (thread-safe)
+        //    and write outcomes into disjoint pre-allocated index slots.
+        const slots = try self.allocator.alloc(ScatterSlot, targets.items.len);
+        @memset(slots, .{ .payload = null });
+        defer {
+            for (slots) |slot| {
+                if (slot.payload) |p| self.allocator.free(p);
+            }
+            self.allocator.free(slots);
+        }
+
+        const deadline_ns: i128 = core.compat.nowNs() + @as(i128, params.deadline_ms) * 1_000_000;
+        var work = ScatterWork{
+            .cluster = self,
+            .targets = targets.items,
+            .slots = slots,
+            .query_b64 = query_b64,
+            .params = params,
+            .deadline_ns = deadline_ns,
+            .next_idx = std.atomic.Value(usize).init(0),
+        };
+
+        const worker_count = @min(targets.items.len, SCATTER_MAX_WORKERS);
+        if (comptime !builtin.single_threaded) {
+            if (worker_count > 1) {
+                var threads: [SCATTER_MAX_WORKERS - 1]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (threads[0..spawned]) |th| th.join();
+
+                for (0..worker_count - 1) |_| {
+                    threads[spawned] = std.Thread.spawn(
+                        core.compat.thread_start,
+                        scatterWorkerRun,
+                        .{&work},
+                    ) catch break;
+                    spawned += 1;
+                }
+                // Calling thread participates as worker 0 and drains any
+                // remaining targets if thread spawn failed.
+                scatterWorkerRun(&work);
+            } else {
+                scatterWorkerRun(&work);
+            }
+        } else {
+            scatterWorkerRun(&work);
+        }
+
+        // 5. Deterministic index-order merge on the calling thread; dedup by
+        //    key keeping max score (first-seen wins ties). Kept keys are
+        //    copied into `allocator` while worker buffers are freed by defer.
         var index = std.StringHashMap(usize).init(allocator);
         defer index.deinit();
         var items: std.ArrayListUnmanaged(ScatterItem) = .empty;
         defer items.deinit(allocator);
+        var items_transferred = false;
+        errdefer if (!items_transferred) {
+            for (items.items) |it| allocator.free(it.key);
+        };
 
         var failed: usize = 0;
-        for (targets.items) |ip| {
-            const payload = self.queryPeerVsearchLocalRaw(allocator, ip, query_b64, params) catch {
+        for (slots) |slot| {
+            const payload = slot.payload orelse {
                 failed += 1;
                 continue;
             };
@@ -994,7 +1114,7 @@ pub const Cluster = struct {
             };
         }
 
-        // 5. Global order + cap. Per-peer k == global k is provably
+        // 6. Global order + cap. Per-peer k == global k is provably
         //    sufficient: the global top-K is a subset of the union of
         //    per-node top-Ks.
         std.sort.heap(ScatterItem, items.items, {}, struct {
@@ -1004,6 +1124,10 @@ pub const Cluster = struct {
         }.greater);
         const n = @min(items.items.len, params.top_k);
         const out = try allocator.dupe(ScatterItem, items.items[0..n]);
+        for (items.items[n..]) |dropped| {
+            allocator.free(dropped.key);
+        }
+        items_transferred = true;
 
         return .{
             .items = out,
@@ -1012,11 +1136,12 @@ pub const Cluster = struct {
         };
     }
 
-    /// One-shot `EXEC vsearch_local_raw` against a single peer. Mirrors
-    /// requestPeerPrefixRoot exactly: fresh TCP connection, 2s SND/RCV
-    /// timeouts (Linux), the #63 outbound handshake (W2 org challenge when
-    /// a node cert is configured, legacy WR otherwise), one WormWire exec
-    /// frame, one response. Returns the peer's JSON payload (owned by
+    /// One-shot `EXEC vsearch_local_raw` against a single peer. Uses a bounded
+    /// TCP connect timeout and enforces the lesser of `params.peer_timeout_ms`
+    /// and the remaining shared `deadline_ns` on socket I/O, runs the #63
+    /// outbound handshake (W3 mutual org challenge when a node cert is
+    /// configured, legacy WR otherwise), sends one WormWire exec frame, and
+    /// reads one response. Returns the peer's JSON payload (owned by
     /// `allocator`).
     fn queryPeerVsearchLocalRaw(
         self: *Cluster,
@@ -1024,16 +1149,31 @@ pub const Cluster = struct {
         ip: [4]u8,
         query_b64: []const u8,
         params: ScatterParams,
+        deadline_ns: i128,
     ) ![]const u8 {
+        const rem_before_connect = remainingScatterMs(deadline_ns) orelse return error.Timeout;
+        const connect_timeout_ms = @min(params.connect_timeout_ms, rem_before_connect);
+        if (connect_timeout_ms == 0) return error.Timeout;
+
         const addr = core.compat.net.Address.initIp4(ip, self.config.peer_port);
-        var stream = try core.compat.net.tcpConnectToAddress(addr);
+        var stream = try core.compat.net.tcpConnectToAddressTimeout(addr, connect_timeout_ms);
         defer stream.close();
 
+        const rem_after_connect = remainingScatterMs(deadline_ns) orelse return error.Timeout;
+        const io_timeout_ms = @min(params.peer_timeout_ms, rem_after_connect);
+        if (io_timeout_ms == 0) return error.Timeout;
+
         if (comptime builtin.os.tag == .linux) {
-            const timeval = std.posix.timeval{ .sec = 2, .usec = 0 };
+            const timeval = std.posix.timeval{
+                .sec = @intCast(io_timeout_ms / 1000),
+                .usec = @intCast((io_timeout_ms % 1000) * 1000),
+            };
             std.posix.setsockopt(stream.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeval)) catch {};
             std.posix.setsockopt(stream.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeval)) catch {};
         }
+        const per_peer_limit_ns = core.compat.nowNs() + @as(i128, io_timeout_ms) * 1_000_000;
+        stream.read_limit_ns = @min(deadline_ns, per_peer_limit_ns);
+        stream.write_timeout_ms = io_timeout_ms;
 
         // Same protocol negotiation as persistent peer connections: mutual W3
         // handshake (encrypted) when we can authenticate, legacy WR otherwise.
@@ -1106,6 +1246,7 @@ pub const Cluster = struct {
             } else {
                 // Dupe the key out of the JSON parse tree before it is freed.
                 const key_copy = try allocator.dupe(u8, k.string);
+                errdefer allocator.free(key_copy);
                 try items.append(allocator, .{ .key = key_copy, .score = score, .timestamp = ts });
                 try index.put(key_copy, items.items.len - 1);
             }
@@ -1661,3 +1802,381 @@ fn parseIpv4(ip_str: []const u8) ?[4]u8 {
     result[3] = @intCast(current);
     return result;
 }
+
+const MockScatterPeer = struct {
+    listener: core.compat.net.ServerCompat,
+    delay_ms: i64,
+    reply_json: ?[]const u8,
+    stop: *std.atomic.Value(bool),
+
+    fn run(self: *MockScatterPeer) void {
+        var conn = self.listener.accept() catch return;
+        defer conn.stream.close();
+        conn.stream.beginRead(2_000, false);
+
+        var magic: [2]u8 = undefined;
+        readExactFromStream(&conn.stream, &magic) catch return;
+
+        const cmd = wire.readFrameAlloc(&conn.stream, std.testing.allocator) catch return;
+        defer protocol.deinitCommand(std.testing.allocator, cmd);
+
+        if (self.delay_ms > 0) {
+            core.compat.io().sleep(.fromMilliseconds(self.delay_ms), .awake) catch {};
+        }
+
+        if (self.reply_json) |payload| {
+            wire.writeResponse(&conn.stream, .{ .value = payload }) catch return;
+        } else {
+            while (!self.stop.load(.acquire)) {
+                core.compat.io().sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    }
+};
+
+fn addTestAlivePeer(cluster: *Cluster, id_byte: u8, ip: [4]u8) !void {
+    var pubkey: [32]u8 = @splat(0);
+    pubkey[0] = id_byte;
+    try cluster.membership.peers.put(pubkey, .{
+        .pubkey = pubkey,
+        .name = "",
+        .state = .alive,
+        .gossip_endpoint = null,
+        .wg_pubkey = null,
+        .mesh_ip = ip,
+        .wg_port = 51830,
+        .lamport = 1,
+        .last_seen_ns = 0,
+        .suspected_at_ns = null,
+        .last_rtt_ns = null,
+        .handshake_complete = true,
+    });
+}
+
+test "Cluster.scatterVsearch: 4 delayed peers execute in parallel" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const ips = [_][4]u8{
+        .{ 127, 0, 0, 2 },
+        .{ 127, 0, 0, 3 },
+        .{ 127, 0, 0, 4 },
+        .{ 127, 0, 0, 5 },
+    };
+    const replies = [_][]const u8{
+        "[{\"k\":\"vec:t:p1\",\"s\":0.91,\"ts\":10},{\"k\":\"vec:t:shared\",\"s\":0.50,\"ts\":11}]",
+        "[{\"k\":\"vec:t:p2\",\"s\":0.82,\"ts\":20},{\"k\":\"vec:t:shared\",\"s\":0.95,\"ts\":21}]",
+        "[{\"k\":\"vec:t:p3\",\"s\":0.73,\"ts\":30}]",
+        "[{\"k\":\"vec:t:p4\",\"s\":0.64,\"ts\":40}]",
+    };
+
+    var stop = std.atomic.Value(bool).init(false);
+    var peers: [4]MockScatterPeer = undefined;
+    var bound: usize = 0;
+    defer for (peers[0..bound]) |*p| p.listener.deinit();
+
+    // Bind first peer on ephemeral port 0, then bind remaining distinct loopback IPs on the same port.
+    peers[0] = .{
+        .listener = try core.compat.net.Address.initIp4(ips[0], 0).listen(.{ .reuse_address = true }),
+        .delay_ms = 100,
+        .reply_json = replies[0],
+        .stop = &stop,
+    };
+    bound = 1;
+    const port = peers[0].listener.getPort();
+    for (1..ips.len) |i| {
+        peers[i] = .{
+            .listener = try core.compat.net.Address.initIp4(ips[i], port).listen(.{ .reuse_address = true }),
+            .delay_ms = 100,
+            .reply_json = replies[i],
+            .stop = &stop,
+        };
+        bound += 1;
+    }
+
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop.store(true, .release);
+        for (threads[0..spawned]) |th| th.join();
+    }
+    for (0..peers.len) |i| {
+        threads[i] = try std.Thread.spawn(core.compat.thread_start, MockScatterPeer.run, .{&peers[i]});
+        spawned += 1;
+    }
+
+    var store = try Store.init(testing.allocator, core.config.Config{ .persistence = .none });
+    defer store.deinit();
+    var event_bus = EventBus.init(testing.allocator);
+    defer event_bus.deinit();
+    var cluster = Cluster.init(testing.allocator, &store, &event_bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-scatter-test-par",
+        .open_mode = true,
+    });
+    defer cluster.deinit();
+
+    for (ips, 0..) |ip, i| {
+        try addTestAlivePeer(&cluster, @intCast(i + 1), ip);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+
+    const t0 = core.compat.nowNs();
+    const res = try cluster.scatterVsearch(arena_state.allocator(), &query, .{
+        .top_k = 5,
+        .namespace = "vec:t:",
+        .metric = "cosine",
+        .decay = 0.0,
+        .mode = "auto",
+        .decay_tau_hours = 168.0,
+    });
+    const elapsed_ms = @divTrunc(core.compat.nowNs() - t0, 1_000_000);
+
+    try testing.expectEqual(@as(usize, 4), res.peers_queried);
+    try testing.expectEqual(@as(usize, 0), res.peers_failed);
+    try testing.expectEqual(@as(usize, 5), res.items.len);
+    // Dedup kept the max score (0.95) for vec:t:shared.
+    try testing.expectEqualStrings("vec:t:shared", res.items[0].key);
+    try testing.expectApproxEqAbs(@as(f32, 0.95), res.items[0].score, 1e-6);
+    try testing.expectEqual(@as(u64, 21), res.items[0].timestamp);
+    // Parallel execution should complete near ~100ms, well under sequential ~400ms.
+    try testing.expect(elapsed_ms < 280);
+}
+
+test "Cluster.scatterVsearch: deterministic index-order merge on equal scores" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const ip_a = [4]u8{ 127, 0, 0, 6 };
+    const ip_b = [4]u8{ 127, 0, 0, 7 };
+
+    var store = try Store.init(testing.allocator, core.config.Config{ .persistence = .none });
+    defer store.deinit();
+    var event_bus = EventBus.init(testing.allocator);
+    defer event_bus.deinit();
+    var cluster = Cluster.init(testing.allocator, &store, &event_bus, .{
+        .peer_port = 0,
+        .config_dir = "/tmp/wormdb-scatter-test-tie",
+        .open_mode = true,
+    });
+    defer cluster.deinit();
+
+    try addTestAlivePeer(&cluster, 10, ip_a);
+    try addTestAlivePeer(&cluster, 20, ip_b);
+
+    // Determine exact target index order from membership table iteration so
+    // index 0 is made intentionally slower than index 1.
+    var ordered_ips: [2][4]u8 = undefined;
+    var count: usize = 0;
+    var iter = cluster.membership.peers.iterator();
+    while (iter.next()) |entry| {
+        ordered_ips[count] = entry.value_ptr.mesh_ip;
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), count);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var peers: [2]MockScatterPeer = undefined;
+    peers[0] = .{
+        .listener = try core.compat.net.Address.initIp4(ordered_ips[0], 0).listen(.{ .reuse_address = true }),
+        .delay_ms = 120, // index 0 responds LATER
+        .reply_json = "[{\"k\":\"vec:t:tie\",\"s\":0.80,\"ts\":111}]",
+        .stop = &stop,
+    };
+    defer peers[0].listener.deinit();
+    const port = peers[0].listener.getPort();
+    cluster.config.peer_port = port;
+
+    peers[1] = .{
+        .listener = try core.compat.net.Address.initIp4(ordered_ips[1], port).listen(.{ .reuse_address = true }),
+        .delay_ms = 0, // index 1 responds IMMEDIATELY
+        .reply_json = "[{\"k\":\"vec:t:tie\",\"s\":0.80,\"ts\":222}]",
+        .stop = &stop,
+    };
+    defer peers[1].listener.deinit();
+
+    var threads: [2]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop.store(true, .release);
+        for (threads[0..spawned]) |th| th.join();
+    }
+    for (0..2) |i| {
+        threads[i] = try std.Thread.spawn(core.compat.thread_start, MockScatterPeer.run, .{&peers[i]});
+        spawned += 1;
+    }
+
+    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const res = try cluster.scatterVsearch(testing.allocator, &query, .{
+        .top_k = 5,
+        .namespace = "vec:t:",
+        .metric = "cosine",
+        .decay = 0.0,
+        .mode = "auto",
+        .decay_tau_hours = 168.0,
+    });
+    defer {
+        for (res.items) |it| testing.allocator.free(it.key);
+        testing.allocator.free(res.items);
+    }
+
+    try testing.expectEqual(@as(usize, 2), res.peers_queried);
+    try testing.expectEqual(@as(usize, 0), res.peers_failed);
+    try testing.expectEqual(@as(usize, 1), res.items.len);
+    // Index 0 must win the tie (ts=111) even though index 1 arrived 120ms earlier.
+    try testing.expectEqual(@as(u64, 111), res.items[0].timestamp);
+}
+
+test "Cluster.scatterVsearch: stalled peer isolated by shared deadline" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const ips = [_][4]u8{
+        .{ 127, 0, 0, 8 },
+        .{ 127, 0, 0, 9 },
+        .{ 127, 0, 0, 10 },
+        .{ 127, 0, 0, 11 },
+    };
+    const replies = [_]?[]const u8{
+        "[{\"k\":\"vec:t:ok1\",\"s\":0.90,\"ts\":1}]",
+        null, // stalled peer: never replies
+        "[{\"k\":\"vec:t:ok2\",\"s\":0.80,\"ts\":2}]",
+        "[{\"k\":\"vec:t:ok3\",\"s\":0.70,\"ts\":3}]",
+    };
+
+    var stop = std.atomic.Value(bool).init(false);
+    var peers: [4]MockScatterPeer = undefined;
+    var bound: usize = 0;
+    defer for (peers[0..bound]) |*p| p.listener.deinit();
+
+    peers[0] = .{
+        .listener = try core.compat.net.Address.initIp4(ips[0], 0).listen(.{ .reuse_address = true }),
+        .delay_ms = 10,
+        .reply_json = replies[0],
+        .stop = &stop,
+    };
+    bound = 1;
+    const port = peers[0].listener.getPort();
+    for (1..ips.len) |i| {
+        peers[i] = .{
+            .listener = try core.compat.net.Address.initIp4(ips[i], port).listen(.{ .reuse_address = true }),
+            .delay_ms = 10,
+            .reply_json = replies[i],
+            .stop = &stop,
+        };
+        bound += 1;
+    }
+
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop.store(true, .release);
+        for (threads[0..spawned]) |th| th.join();
+    }
+    for (0..peers.len) |i| {
+        threads[i] = try std.Thread.spawn(core.compat.thread_start, MockScatterPeer.run, .{&peers[i]});
+        spawned += 1;
+    }
+
+    var store = try Store.init(testing.allocator, core.config.Config{ .persistence = .none });
+    defer store.deinit();
+    var event_bus = EventBus.init(testing.allocator);
+    defer event_bus.deinit();
+    var cluster = Cluster.init(testing.allocator, &store, &event_bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-scatter-test-deadline",
+        .open_mode = true,
+    });
+    defer cluster.deinit();
+
+    for (ips, 0..) |ip, i| {
+        try addTestAlivePeer(&cluster, @intCast(30 + i), ip);
+    }
+
+    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const t0 = core.compat.nowNs();
+    const res = try cluster.scatterVsearch(testing.allocator, &query, .{
+        .top_k = 5,
+        .namespace = "vec:t:",
+        .metric = "cosine",
+        .decay = 0.0,
+        .mode = "auto",
+        .decay_tau_hours = 168.0,
+        .connect_timeout_ms = 250,
+        .peer_timeout_ms = 2_000,
+        .deadline_ms = 250,
+    });
+    defer {
+        for (res.items) |it| testing.allocator.free(it.key);
+        testing.allocator.free(res.items);
+    }
+    const elapsed_ms = @divTrunc(core.compat.nowNs() - t0, 1_000_000);
+
+    try testing.expectEqual(@as(usize, 4), res.peers_queried);
+    try testing.expectEqual(@as(usize, 1), res.peers_failed);
+    try testing.expectEqual(@as(usize, 3), res.items.len);
+    try testing.expectEqualStrings("vec:t:ok1", res.items[0].key);
+    try testing.expectEqualStrings("vec:t:ok2", res.items[1].key);
+    try testing.expectEqualStrings("vec:t:ok3", res.items[2].key);
+    // Shared deadline (250ms) must bound total latency well below per-peer 2000ms timeout.
+    try testing.expect(elapsed_ms < 700);
+}
+
+test "Cluster.scatterVsearch: single-target inline fallback and top_k truncation leak check" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const ip = [4]u8{ 127, 0, 0, 12 };
+    var stop = std.atomic.Value(bool).init(false);
+    var peer = MockScatterPeer{
+        .listener = try core.compat.net.Address.initIp4(ip, 0).listen(.{ .reuse_address = true }),
+        .delay_ms = 0,
+        .reply_json = "[{\"k\":\"vec:t:a\",\"s\":0.9,\"ts\":1},{\"k\":\"vec:t:b\",\"s\":0.7,\"ts\":2},{\"k\":\"vec:t:c\",\"s\":0.5,\"ts\":3}]",
+        .stop = &stop,
+    };
+    defer peer.listener.deinit();
+    const port = peer.listener.getPort();
+
+    const th = try std.Thread.spawn(core.compat.thread_start, MockScatterPeer.run, .{&peer});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    var store = try Store.init(testing.allocator, core.config.Config{ .persistence = .none });
+    defer store.deinit();
+    var event_bus = EventBus.init(testing.allocator);
+    defer event_bus.deinit();
+    var cluster = Cluster.init(testing.allocator, &store, &event_bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-scatter-test-single",
+        .open_mode = true,
+    });
+    defer cluster.deinit();
+
+    try addTestAlivePeer(&cluster, 50, ip);
+
+    const query = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const res = try cluster.scatterVsearch(testing.allocator, &query, .{
+        .top_k = 2,
+        .namespace = "vec:t:",
+        .metric = "cosine",
+        .decay = 0.0,
+        .mode = "auto",
+        .decay_tau_hours = 168.0,
+    });
+    defer {
+        for (res.items) |it| testing.allocator.free(it.key);
+        testing.allocator.free(res.items);
+    }
+
+    try testing.expectEqual(@as(usize, 1), res.peers_queried);
+    try testing.expectEqual(@as(usize, 0), res.peers_failed);
+    try testing.expectEqual(@as(usize, 2), res.items.len);
+    try testing.expectEqualStrings("vec:t:a", res.items[0].key);
+    try testing.expectEqualStrings("vec:t:b", res.items[1].key);
+}
+

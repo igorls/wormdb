@@ -808,6 +808,33 @@ fn setNonblocking(handle: std.posix.fd_t) !void {
     if (std.c.fcntl(handle, std.posix.F.SETFL, flags | nonblock) < 0) return error.Unexpected;
 }
 
+fn clearNonblocking(handle: std.posix.fd_t) !void {
+    const flags = std.c.fcntl(handle, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return error.Unexpected;
+    const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(handle, std.posix.F.SETFL, flags & ~nonblock) < 0) return error.Unexpected;
+}
+
+const ConnectTimeoutError = error{
+    ConnectionRefused,
+    Timeout,
+    NetworkUnreachable,
+    HostUnreachable,
+    AccessDenied,
+    ConnectFailed,
+};
+
+fn mapConnectErrno(err: std.posix.E) ConnectTimeoutError {
+    return switch (err) {
+        .CONNREFUSED => error.ConnectionRefused,
+        .TIMEDOUT => error.Timeout,
+        .NETUNREACH => error.NetworkUnreachable,
+        .HOSTUNREACH => error.HostUnreachable,
+        .ACCES, .PERM => error.AccessDenied,
+        else => error.ConnectFailed,
+    };
+}
+
 fn waitReadable(handle: std.posix.fd_t, deadline_ns: i128) !void {
     while (true) {
         const remaining = deadline_ns - nowNs();
@@ -1162,6 +1189,102 @@ pub const net = if (wasm_target) struct {} else struct {
         const stream = try std.Io.net.IpAddress.connect(&addr.inner, zio, .{ .mode = .stream });
         return .{ .inner = stream };
     }
+
+    /// Connect to a remote TCP address with a bounded connect timeout (ms).
+    /// On POSIX, uses a non-blocking socket + poll(POLLOUT) + SO_ERROR check,
+    /// then restores blocking mode so the returned Stream matches
+    /// `tcpConnectToAddress`. On Windows, falls back to `tcpConnectToAddress`
+    /// (clustering is Linux-only).
+    pub fn tcpConnectToAddressTimeout(addr: Address, timeout_ms: u32) !Stream {
+        if (comptime builtin.os.tag == .windows) {
+            return tcpConnectToAddress(addr);
+        }
+        if (timeout_ms == 0) return error.Timeout;
+
+        const deadline_ns = nowNs() + @as(i128, timeout_ms) * 1_000_000;
+
+        var storage_buf = std.mem.zeroes(std.posix.sockaddr.storage);
+        var addr_len: std.posix.socklen_t = undefined;
+        var family: u32 = undefined;
+        switch (addr.inner) {
+            .ip4 => |ip4| {
+                family = std.posix.AF.INET;
+                const sa: *std.posix.sockaddr.in = @ptrCast(&storage_buf);
+                sa.* = .{
+                    .family = std.posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                };
+                addr_len = @sizeOf(std.posix.sockaddr.in);
+            },
+            .ip6 => |ip6| {
+                family = std.posix.AF.INET6;
+                const sa: *std.posix.sockaddr.in6 = @ptrCast(&storage_buf);
+                sa.* = .{
+                    .family = std.posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = ip6.flow,
+                    .addr = ip6.bytes,
+                    .scope_id = ip6.interface.index,
+                };
+                addr_len = @sizeOf(std.posix.sockaddr.in6);
+            },
+        }
+
+        const sock_type: u32 = if (comptime builtin.os.tag == .linux)
+            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC
+        else
+            std.posix.SOCK.STREAM;
+
+        const fd = try socket(family, sock_type, std.posix.IPPROTO.TCP);
+        errdefer close(fd);
+
+        if (comptime builtin.os.tag != .linux) {
+            try setNonblocking(fd);
+            _ = std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+        }
+
+        const rc = std.c.connect(fd, @ptrCast(&storage_buf), addr_len);
+        if (rc < 0) {
+            const err = std.posix.errno(rc);
+            switch (err) {
+                .INPROGRESS, .AGAIN, .INTR => {
+                    while (true) {
+                        const remaining = deadline_ns - nowNs();
+                        if (remaining <= 0) return error.Timeout;
+                        const ms: c_int = @intCast(@min(@divTrunc(remaining + 999_999, 1_000_000), std.math.maxInt(c_int)));
+                        var pfd = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 };
+                        const prc = std.c.poll(@ptrCast(&pfd), 1, ms);
+                        if (prc < 0) {
+                            if (std.posix.errno(prc) == .INTR) continue;
+                            return error.ConnectFailed;
+                        }
+                        if (prc == 0) return error.Timeout;
+                        if ((pfd.revents & std.posix.POLL.NVAL) != 0) return error.ConnectFailed;
+                        var so_err: c_int = 0;
+                        var so_err_len: std.posix.socklen_t = @sizeOf(c_int);
+                        if (std.c.getsockopt(
+                            fd,
+                            std.posix.SOL.SOCKET,
+                            std.posix.SO.ERROR,
+                            @ptrCast(&so_err),
+                            &so_err_len,
+                        ) != 0) return error.ConnectFailed;
+                        if (so_err != 0) {
+                            if (so_err < 0) return error.ConnectFailed;
+                            const mapped = intToEnum(std.posix.E, so_err) catch return error.ConnectFailed;
+                            return mapConnectErrno(mapped);
+                        }
+                        break;
+                    }
+                },
+                else => return mapConnectErrno(err),
+            }
+        }
+
+        try clearNonblocking(fd);
+        return .{ .inner = .{ .socket = .{ .handle = fd, .address = addr.inner } } };
+    }
 };
 
 /// Stand-in for `cluster.Cluster` on a narrow-atomics target, where the cluster graph is
@@ -1357,6 +1480,58 @@ test "setNoDelay actually enables TCP_NODELAY in the kernel" {
     try testing.expect(!(try getNoDelay(conn.stream.getHandle())));
     setNoDelay(conn.stream.getHandle());
     try testing.expect(try getNoDelay(conn.stream.getHandle()));
+}
+
+test "tcpConnectToAddressTimeout connects on loopback and enforces zero/refused failures" {
+    if (comptime wasm_target) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const bound_port = listener.getPort();
+
+    const connect_addr = net.Address.initIp4(.{ 127, 0, 0, 1 }, bound_port);
+
+    // Zero timeout must fail immediately on POSIX.
+    if (comptime builtin.os.tag != .windows) {
+        try testing.expectError(error.Timeout, net.tcpConnectToAddressTimeout(connect_addr, 0));
+    }
+
+    const Peer = struct {
+        listener: *net.ServerCompat,
+        fn run(p: @This()) void {
+            var conn = p.listener.accept() catch return;
+            defer conn.stream.close();
+            var buf: [4]u8 = undefined;
+            _ = conn.stream.read(&buf) catch return;
+            conn.stream.writeAll("ok!!") catch {};
+        }
+    };
+    const th = try std.Thread.spawn(thread_start, Peer.run, .{Peer{ .listener = &listener }});
+    defer th.join();
+
+    var client = try net.tcpConnectToAddressTimeout(connect_addr, 1_000);
+    defer client.close();
+    try client.writeAll("ping");
+    var reply: [4]u8 = undefined;
+    const n = try client.read(&reply);
+    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqualStrings("ok!!", &reply);
+
+    // Closed port should fail promptly with ConnectionRefused (or error) rather than hanging.
+    // On Windows, tcpConnectToAddressTimeout falls back to blocking tcpConnectToAddress and
+    // Winsock's loopback connect() retries SYN for ~2s before returning WSAECONNREFUSED.
+    if (comptime builtin.os.tag != .windows) {
+        var temp_listener = try (try net.Address.parseIp("127.0.0.1", 0)).listen(.{ .reuse_address = true });
+        const closed_port = temp_listener.getPort();
+        temp_listener.deinit();
+        const t0 = nowNs();
+        const closed_res = net.tcpConnectToAddressTimeout(net.Address.initIp4(.{ 127, 0, 0, 1 }, closed_port), 500);
+        const elapsed_ms = @divTrunc(nowNs() - t0, 1_000_000);
+        try testing.expect(closed_res == error.ConnectionRefused or closed_res == error.ConnectFailed or closed_res == error.Timeout);
+        try testing.expect(elapsed_ms < 500);
+    }
 }
 
 test "ShardedRwLock basic single-threaded lock and unlock" {

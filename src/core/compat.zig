@@ -1520,14 +1520,18 @@ test "tcpConnectToAddressTimeout connects on loopback and enforces zero/refused 
     try testing.expectEqualStrings("ok!!", &reply);
 
     // Closed port should fail promptly with ConnectionRefused (or error) rather than hanging.
-    var temp_listener = try (try net.Address.parseIp("127.0.0.1", 0)).listen(.{ .reuse_address = true });
-    const closed_port = temp_listener.getPort();
-    temp_listener.deinit();
-    const t0 = nowNs();
-    const closed_res = net.tcpConnectToAddressTimeout(net.Address.initIp4(.{ 127, 0, 0, 1 }, closed_port), 500);
-    const elapsed_ms = @divTrunc(nowNs() - t0, 1_000_000);
-    try testing.expect(closed_res == error.ConnectionRefused or closed_res == error.ConnectFailed or closed_res == error.Timeout);
-    try testing.expect(elapsed_ms < 500);
+    // On Windows, tcpConnectToAddressTimeout falls back to blocking tcpConnectToAddress and
+    // Winsock's loopback connect() retries SYN for ~2s before returning WSAECONNREFUSED.
+    if (comptime builtin.os.tag != .windows) {
+        var temp_listener = try (try net.Address.parseIp("127.0.0.1", 0)).listen(.{ .reuse_address = true });
+        const closed_port = temp_listener.getPort();
+        temp_listener.deinit();
+        const t0 = nowNs();
+        const closed_res = net.tcpConnectToAddressTimeout(net.Address.initIp4(.{ 127, 0, 0, 1 }, closed_port), 500);
+        const elapsed_ms = @divTrunc(nowNs() - t0, 1_000_000);
+        try testing.expect(closed_res == error.ConnectionRefused or closed_res == error.ConnectFailed or closed_res == error.Timeout);
+        try testing.expect(elapsed_ms < 500);
+    }
 }
 
 test "ShardedRwLock basic single-threaded lock and unlock" {

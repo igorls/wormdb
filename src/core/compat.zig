@@ -1200,11 +1200,11 @@ pub const net = if (wasm_target) struct {} else struct {
         timeout_ms: u32,
         cancel: ?*const std.atomic.Value(bool),
     ) !Stream {
-        if (comptime builtin.os.tag == .windows) {
-            return tcpConnectToAddress(addr);
-        }
         if (cancel) |flag| {
             if (flag.load(.acquire)) return error.Canceled;
+        }
+        if (comptime builtin.os.tag == .windows) {
+            return tcpConnectToAddress(addr);
         }
         const ip4 = switch (addr.inner) {
             .ip4 => |v| v,

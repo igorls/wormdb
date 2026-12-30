@@ -51,6 +51,7 @@ pub fn execute(ctx: ExecContext, cmd: Command) !Response {
         .enforce => |maybe_state| {
             if (auth.operationForCommand(cmd) != null) {
                 const state = maybe_state orelse return Response{ .err = "auth required" };
+                if (state.isExpired()) return Response{ .err = "auth required" };
                 if (!auth.commandPermittedUnion(state, cmd)) return Response{ .err = "permission denied" };
             }
         },
@@ -467,7 +468,7 @@ test "executor auth gate: enforce blocks unauthenticated writes, public passes, 
         const state = auth.TokenState{
             .subject = "u",
             .iat = 0,
-            .exp = 0,
+            .exp = std.math.maxInt(u64),
             .jti = 0,
             .capabilities = &[_]auth.Capability{
                 .{ .op = .set, .match_type = .prefix, .pattern = "ok:" },
@@ -496,7 +497,7 @@ test "SAVE requires universal admin authority before reaching storage" {
         .{ .op = .all, .match_type = .prefix, .pattern = "tenant:" },
         .{ .op = .all, .match_type = .exact, .pattern = "" },
     };
-    var state = auth.TokenState{ .subject = "test", .iat = 0, .exp = 0, .jti = 0, .capabilities = &.{} };
+    var state = auth.TokenState{ .subject = "test", .iat = 0, .exp = std.math.maxInt(u64), .jti = 0, .capabilities = &.{} };
     ctx.auth = .{ .enforce = &state };
     for (&denied_caps) |*cap| {
         state.capabilities = @as([*]const auth.Capability, @ptrCast(cap))[0..1];
@@ -532,7 +533,7 @@ test "EXEC key scope: procedures authorize the keys they touch, not just their n
         .{ .op = .get, .match_type = .prefix, .pattern = "tenant:a:" },
         .{ .op = .set, .match_type = .prefix, .pattern = "tenant:a:" },
     };
-    const state = auth.TokenState{ .subject = "a", .iat = 0, .exp = 0, .jti = 0, .capabilities = &caps };
+    const state = auth.TokenState{ .subject = "a", .iat = 0, .exp = std.math.maxInt(u64), .jti = 0, .capabilities = &caps };
     var ctx = base;
     ctx.auth = .{ .enforce = &state };
 
@@ -572,4 +573,83 @@ test "EXEC key scope: procedures authorize the keys they touch, not just their n
     // Trusted callers (replication, maintenance) are unaffected.
     const trusted = try execute(base, Command{ .exec = .{ .procedure = "scan", .args = &.{""} } });
     try testing.expect(trusted == .value);
+}
+
+test "executor auth gate: expired SCT rejects protected commands and allows public commands" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    try store.set("k1", "v1", false);
+
+    const base = ExecContext{
+        .allocator = testing.allocator,
+        .store = &store,
+        .event_bus = &bus,
+        .cluster = null,
+    };
+
+    const all_caps = [_]auth.Capability{
+        .{ .op = .all, .match_type = .wildcard, .pattern = "" },
+    };
+
+    const now: u64 = @intCast(@divFloor(core.compat.nowMs(), 1000));
+
+    // Boundary: exp == now is expired (matches TokenState.isExpired(): now >= exp).
+    const boundary_expired = auth.TokenState{
+        .subject = "alice",
+        .iat = now - 60,
+        .exp = now,
+        .jti = 1,
+        .capabilities = &all_caps,
+    };
+    var expired_ctx = base;
+    expired_ctx.auth = .{ .enforce = &boundary_expired };
+
+    // Protected commands (get, set, delete, exec) must be rejected with "auth required".
+    const get_resp = try execute(expired_ctx, Command{ .get = "k1" });
+    try testing.expect(get_resp == .err);
+    try testing.expectEqualStrings("auth required", get_resp.err);
+
+    const set_resp = try execute(expired_ctx, Command{ .set = .{ .key = "k2", .value = "v2" } });
+    try testing.expect(set_resp == .err);
+    try testing.expectEqualStrings("auth required", set_resp.err);
+    try testing.expect(store.getUnsafe("k2") == null);
+
+    const del_resp = try execute(expired_ctx, Command{ .delete = "k1" });
+    try testing.expect(del_resp == .err);
+    try testing.expectEqualStrings("auth required", del_resp.err);
+    try testing.expect(store.getUnsafe("k1") != null);
+
+    const exec_resp = try execute(expired_ctx, Command{ .exec = .{ .procedure = "increment", .args = &.{"counter"} } });
+    try testing.expect(exec_resp == .err);
+    try testing.expectEqualStrings("auth required", exec_resp.err);
+    try testing.expect(store.getUnsafe("counter") == null);
+
+    // Public command (STATUS) still succeeds even with an expired token.
+    const status_resp = try execute(expired_ctx, .status);
+    try testing.expect(status_resp == .value);
+    if (status_resp.value) |v| testing.allocator.free(v);
+
+    // Valid token (exp == now + 60) succeeds for protected commands.
+    const valid_state = auth.TokenState{
+        .subject = "alice",
+        .iat = now,
+        .exp = now + 60,
+        .jti = 2,
+        .capabilities = &all_caps,
+    };
+    var valid_ctx = base;
+    valid_ctx.auth = .{ .enforce = &valid_state };
+
+    const valid_get = try execute(valid_ctx, Command{ .get = "k1" });
+    try testing.expect(valid_get == .value);
+    if (valid_get.value) |v| testing.allocator.free(v);
+
+    try testing.expect(try execute(valid_ctx, Command{ .set = .{ .key = "k2", .value = "v2" } }) == .ok);
+    try testing.expect(store.getUnsafe("k2") != null);
+    try testing.expect(try execute(valid_ctx, Command{ .delete = "k2" }) == .ok);
+    try testing.expect(store.getUnsafe("k2") == null);
 }

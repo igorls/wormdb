@@ -142,24 +142,211 @@ const SyncStats = struct {
     skipped_bq: usize = 0,
 };
 
-/// A persistent WormWire TCP connection to a peer WormDB node.
+const PEER_CONNECT_TIMEOUT_MS: u32 = 2000;
+const PEER_QUEUE_MAX_ENTRIES: usize = 4096;
+/// 32 MiB byte budget per peer queue: comfortably accommodates a ~9 MiB
+/// `VRABITQ_INSTALL` frame plus subsequent `bq:*` SET frames while bounding
+/// per-peer heap usage.
+const PEER_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+const AllocBufWriter = struct {
+    allocator: std.mem.Allocator,
+    list: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn writeAll(self: *AllocBufWriter, data: []const u8) !void {
+        try self.list.appendSlice(self.allocator, data);
+    }
+
+    pub fn deinit(self: *AllocBufWriter) void {
+        self.list.deinit(self.allocator);
+    }
+};
+
+const FrameAuth = union(enum) {
+    unrestricted,
+    authenticated_only,
+    single_key: []u8,
+    multi_key: [][]u8,
+
+    fn byteSize(self: *const FrameAuth) usize {
+        return switch (self.*) {
+            .unrestricted, .authenticated_only => 0,
+            .single_key => |k| k.len,
+            .multi_key => |ks| blk: {
+                var total: usize = 0;
+                for (ks) |k| total += k.len;
+                break :blk total;
+            },
+        };
+    }
+
+    fn deinit(self: *FrameAuth, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .unrestricted, .authenticated_only => {},
+            .single_key => |k| allocator.free(k),
+            .multi_key => |ks| {
+                for (ks) |k| allocator.free(k);
+                allocator.free(ks);
+            },
+        }
+    }
+};
+
+const FrameAuthSpec = union(enum) {
+    unrestricted,
+    authenticated_only,
+    single_key: []const u8,
+    multi_items: []const Command.VbulkinsertParams.BulkItem,
+
+    fn byteSize(self: FrameAuthSpec, enforce_auth: bool) usize {
+        if (!enforce_auth) return 0;
+        return switch (self) {
+            .unrestricted, .authenticated_only => 0,
+            .single_key => |k| k.len,
+            .multi_items => |items| blk: {
+                var total: usize = 0;
+                for (items) |it| total += it.key.len;
+                break :blk total;
+            },
+        };
+    }
+
+    fn clone(self: FrameAuthSpec, allocator: std.mem.Allocator, enforce_auth: bool) !FrameAuth {
+        if (!enforce_auth) return .unrestricted;
+        return switch (self) {
+            .unrestricted => .unrestricted,
+            .authenticated_only => .authenticated_only,
+            .single_key => |k| .{ .single_key = try allocator.dupe(u8, k) },
+            .multi_items => |items| blk: {
+                const keys = try allocator.alloc([]u8, items.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (keys[0..initialized]) |k| allocator.free(k);
+                    allocator.free(keys);
+                }
+                for (items, 0..) |it, i| {
+                    keys[i] = try allocator.dupe(u8, it.key);
+                    initialized += 1;
+                }
+                break :blk .{ .multi_key = keys };
+            },
+        };
+    }
+};
+
+const QueuedFrame = struct {
+    wire_bytes: []u8,
+    auth: FrameAuth,
+
+    fn byteSize(self: *const QueuedFrame) usize {
+        return self.wire_bytes.len + self.auth.byteSize();
+    }
+
+    fn deinit(self: *QueuedFrame, allocator: std.mem.Allocator) void {
+        allocator.free(self.wire_bytes);
+        self.auth.deinit(allocator);
+    }
+};
+
+/// Bounded FIFO ring buffer of pre-encoded WormWire frames for one peer.
+const PeerQueue = struct {
+    buf: []QueuedFrame = &.{},
+    head: usize = 0,
+    len: usize = 0,
+    bytes: usize = 0,
+
+    fn push(self: *PeerQueue, allocator: std.mem.Allocator, frame: QueuedFrame) !void {
+        if (self.len == self.buf.len) {
+            const new_cap: usize = if (self.buf.len == 0) 16 else self.buf.len * 2;
+            const new_buf = try allocator.alloc(QueuedFrame, new_cap);
+            for (0..self.len) |i| {
+                new_buf[i] = self.buf[(self.head + i) % self.buf.len];
+            }
+            if (self.buf.len > 0) allocator.free(self.buf);
+            self.buf = new_buf;
+            self.head = 0;
+        }
+        const tail = (self.head + self.len) % self.buf.len;
+        self.buf[tail] = frame;
+        self.len += 1;
+        self.bytes += frame.byteSize();
+    }
+
+    fn pop(self: *PeerQueue) ?QueuedFrame {
+        if (self.len == 0) return null;
+        const frame = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len;
+        self.len -= 1;
+        self.bytes -= frame.byteSize();
+        return frame;
+    }
+
+    fn clear(self: *PeerQueue, allocator: std.mem.Allocator) void {
+        for (0..self.len) |i| {
+            var frame = self.buf[(self.head + i) % self.buf.len];
+            frame.deinit(allocator);
+        }
+        self.head = 0;
+        self.len = 0;
+        self.bytes = 0;
+    }
+
+    fn deinit(self: *PeerQueue, allocator: std.mem.Allocator) void {
+        self.clear(allocator);
+        if (self.buf.len > 0) {
+            allocator.free(self.buf);
+            self.buf = &.{};
+        }
+    }
+};
+
+/// A heap-allocated persistent WormWire TCP connection and background worker
+/// for a single peer WormDB node.
+///
+/// Lock hierarchy:
+///   - `Cluster.mutex` -> `PeerConnection.mutex` (metadata/enqueue only).
+///   - Neither `Cluster.mutex` nor `PeerConnection.mutex` is ever held across
+///     TCP connects, handshakes, anti-entropy sync, or socket I/O.
+///   - `stream`, `session`, `secure`, and `last_connect_attempt_ns` are owned
+///     exclusively by the peer's worker thread while it is running.
 const PeerConnection = struct {
+    cluster: *Cluster,
     mesh_ip: [4]u8,
+
+    // ── Shared in-memory state guarded by `mutex` ──
+    mutex: core.compat.Mutex = .{},
     /// Real network IP of the peer (from SWIM endpoint exchange).
     /// Used for replication connections instead of mesh IP when available,
     /// since WireGuard tunnels may not be functional (e.g. Docker).
     real_addr: ?[4]u8,
-    stream: ?core.compat.net.Stream,
-    last_connect_attempt_ns: i128,
-    /// Set to true when a new connection is established.
-    /// Consumed by replicateWrite to trigger a full-state anti-entropy sync.
+    /// Set when a new connection is established or the queue overflows.
+    /// Consumed by the peer worker to trigger anti-entropy sync before
+    /// draining subsequent queued frames.
     needs_sync: bool,
-    /// Set by onPeerDead, cleared by onPeerJoin. Prevents blocking TCP connect
-    /// attempts to unreachable peers.
+    /// Set by onPeerDead, cleared by onPeerJoin. Prevents connect attempts
+    /// to unreachable peers.
     is_dead: bool,
+    disconnect_requested: bool = false,
+    reset_backoff: bool = false,
+    stop_requested: bool = false,
+    connected: bool = false,
+    authenticated_org: ?org_trust.PeerOrg = null,
+    active_fd: ?std.posix.fd_t = null,
+    probe_fd: ?std.posix.fd_t = null,
     root_sync: RootSyncState,
     root_sync_last_ms: u64,
     root_sync_missing_ranges: usize,
+    queue: PeerQueue = .{},
+    max_queue_entries: usize = PEER_QUEUE_MAX_ENTRIES,
+    max_queue_bytes: usize = PEER_QUEUE_MAX_BYTES,
+
+    // ── Worker wake & cooperative cancellation ──
+    wake_futex: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop_atomic: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    // ── Worker-thread-exclusive connection state ──
+    stream: ?core.compat.net.Stream = null,
+    last_connect_attempt_ns: i128 = 0,
     /// Set by a completed W3 handshake: the peer's proven org + session keys.
     /// Null on a legacy (WR) link. Under enforcement a peer without a session
     /// receives nothing (see `Cluster.peerMayReceive`).
@@ -167,51 +354,197 @@ const PeerConnection = struct {
     /// Cipher state for the W3 link; every frame on `stream` goes through it.
     secure: ?secure_channel.SecureStream = null,
 
-    fn connect(self: *PeerConnection, cluster: *const Cluster) void {
-        if (self.stream != null) return;
-        if (self.is_dead) return;
+    // ── Worker thread handle (guarded by Cluster.mutex) ──
+    worker_thread: ?std.Thread = null,
 
-        const port = cluster.config.peer_port;
-        const now = core.compat.nowNs();
-        if (now - self.last_connect_attempt_ns < 2_000_000_000) return;
-        self.last_connect_attempt_ns = now;
+    fn init(cluster: *Cluster, mesh_ip: [4]u8, real_addr: ?[4]u8) PeerConnection {
+        return .{
+            .cluster = cluster,
+            .mesh_ip = mesh_ip,
+            .real_addr = real_addr,
+            .needs_sync = true,
+            .is_dead = false,
+            .root_sync = .unknown,
+            .root_sync_last_ms = 0,
+            .root_sync_missing_ranges = 0,
+        };
+    }
 
-        // Use real network IP (Docker bridge / LAN) if available,
-        // fall back to mesh IP (requires WireGuard tunnel).
-        const ip = self.real_addr orelse self.mesh_ip;
-        const addr = core.compat.net.Address.initIp4(ip, port);
-        const stream = core.compat.net.tcpConnectToAddress(addr) catch return;
+    /// Clean up all resources. Caller must have already stopped and joined `worker_thread`.
+    fn deinit(self: *PeerConnection, allocator: std.mem.Allocator) void {
+        self.disconnectWorker();
+        self.queue.deinit(allocator);
+    }
 
-        // Set send timeout so writeAll to dead peers times out in 2s
-        // instead of blocking for 30+ seconds (Linux TCP keepalive default).
-        // POSIX-only (std.posix.setsockopt is a compile-error on Windows); the
-        // cluster path only runs on Linux, so this is gated rather than ported.
-        if (comptime builtin.os.tag == .linux) {
-            const timeval = std.posix.timeval{ .sec = 2, .usec = 0 };
-            std.posix.setsockopt(stream.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeval)) catch {};
-            // The W2 handshake reads the server's challenge — bound that read too.
-            std.posix.setsockopt(stream.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeval)) catch {};
+    fn wakeLocked(self: *PeerConnection) void {
+        _ = self.wake_futex.fetchAdd(1, .release);
+        core.compat.Futex.wake(&self.wake_futex, 1);
+    }
+
+    fn enqueueFrame(
+        self: *PeerConnection,
+        wire_bytes: []const u8,
+        auth_spec: FrameAuthSpec,
+        require_connected_and_auth: bool,
+    ) bool {
+        const enforce_auth = if (self.cluster.config.org_trust) |t| t.enforce else false;
+        const estimated_bytes = wire_bytes.len + auth_spec.byteSize(enforce_auth);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.stop_requested) return false;
+        if (self.is_dead) {
+            self.needs_sync = true;
+            return false;
+        }
+        if (require_connected_and_auth) {
+            if (!self.connected) {
+                self.wakeLocked();
+                return false;
+            }
+            if (enforce_auth and self.authenticated_org == null) {
+                return false;
+            }
         }
 
-        var stream_mut = stream;
-        const session = cluster.replOutboundHandshake(&stream_mut) catch |err| {
+        if (self.queue.len >= self.max_queue_entries or
+            self.queue.bytes + estimated_bytes > self.max_queue_bytes)
+        {
+            self.queue.clear(self.cluster.allocator);
+            self.needs_sync = true;
+            self.wakeLocked();
+            return false;
+        }
+
+        const owned_wire = self.cluster.allocator.dupe(u8, wire_bytes) catch {
+            self.queue.clear(self.cluster.allocator);
+            self.needs_sync = true;
+            self.wakeLocked();
+            return false;
+        };
+        const owned_auth = auth_spec.clone(self.cluster.allocator, enforce_auth) catch {
+            self.cluster.allocator.free(owned_wire);
+            self.queue.clear(self.cluster.allocator);
+            self.needs_sync = true;
+            self.wakeLocked();
+            return false;
+        };
+        var frame = QueuedFrame{
+            .wire_bytes = owned_wire,
+            .auth = owned_auth,
+        };
+        self.queue.push(self.cluster.allocator, frame) catch {
+            frame.deinit(self.cluster.allocator);
+            self.queue.clear(self.cluster.allocator);
+            self.needs_sync = true;
+            self.wakeLocked();
+            return false;
+        };
+        self.wakeLocked();
+        return true;
+    }
+
+    fn popFrame(self: *PeerConnection) ?QueuedFrame {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.queue.pop();
+    }
+
+    fn dropQueueAndMarkSync(self: *PeerConnection) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.queue.clear(self.cluster.allocator);
+        self.needs_sync = true;
+    }
+
+    /// Connect to `target_ip` from the peer worker thread without holding any mutex.
+    /// Returns true if a network connect attempt was performed.
+    fn connectWorker(self: *PeerConnection, target_ip: [4]u8) bool {
+        if (self.stream != null) return false;
+
+        var reset_backoff = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_dead or self.stop_requested) return false;
+            reset_backoff = self.reset_backoff;
+            self.reset_backoff = false;
+        }
+
+        if (reset_backoff) self.last_connect_attempt_ns = 0;
+
+        const port = self.cluster.config.peer_port;
+        const now = core.compat.nowNs();
+        if (self.last_connect_attempt_ns != 0 and now - self.last_connect_attempt_ns < 2_000_000_000) return false;
+        self.last_connect_attempt_ns = now;
+
+        const addr = core.compat.net.Address.initIp4(target_ip, port);
+        var stream_mut = core.compat.net.tcpConnectToAddressTimeout(
+            addr,
+            PEER_CONNECT_TIMEOUT_MS,
+            &self.stop_atomic,
+        ) catch return true;
+
+        // Set send/recv timeouts so writeAll/handshake to dead peers times out
+        // in 2s instead of blocking for 30+ seconds.
+        if (comptime builtin.os.tag == .linux) {
+            const timeval = std.posix.timeval{ .sec = 2, .usec = 0 };
+            std.posix.setsockopt(stream_mut.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeval)) catch {};
+            std.posix.setsockopt(stream_mut.getHandle(), std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeval)) catch {};
+        }
+
+        // Publish active_fd before handshake so shutdown/onPeerDead can interrupt
+        // a stalled handshake without racing with close().
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.stop_requested or self.is_dead or self.disconnect_requested) {
+                stream_mut.close();
+                return true;
+            }
+            self.active_fd = stream_mut.getHandle();
+        }
+
+        const session = self.cluster.replOutboundHandshake(&stream_mut) catch |err| {
+            {
+                self.mutex.lock();
+                self.active_fd = null;
+                self.mutex.unlock();
+            }
             std.log.warn("cluster: replication handshake to {d}.{d}.{d}.{d}:{d} failed: {s}", .{
-                ip[0], ip[1], ip[2], ip[3], port, @errorName(err),
+                target_ip[0], target_ip[1], target_ip[2], target_ip[3], port, @errorName(err),
             });
             stream_mut.close();
-            return;
+            return true;
         };
 
         self.stream = stream_mut;
         self.session = session;
-        if (session) |sess| self.secure = secure_channel.SecureStream.init(cluster.allocator, sess.keys);
-        self.needs_sync = true;
+        if (session) |sess| self.secure = secure_channel.SecureStream.init(self.cluster.allocator, sess.keys);
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.connected = true;
+            self.authenticated_org = if (session) |sess| sess.org else null;
+            self.needs_sync = true;
+        }
+
         std.log.info("cluster: connected to peer {d}.{d}.{d}.{d}:{d}", .{
-            ip[0], ip[1], ip[2], ip[3], port,
+            target_ip[0], target_ip[1], target_ip[2], target_ip[3], port,
         });
+        return true;
     }
 
-    fn disconnect(self: *PeerConnection) void {
+    fn disconnectWorker(self: *PeerConnection) void {
+        {
+            self.mutex.lock();
+            self.active_fd = null;
+            self.connected = false;
+            self.authenticated_org = null;
+            self.mutex.unlock();
+        }
         if (self.secure) |*sec| sec.deinit();
         self.secure = null;
         if (self.session) |*sess| sess.keys.wipe();
@@ -222,6 +555,27 @@ const PeerConnection = struct {
         }
     }
 
+    fn sendRawFrameWorker(self: *PeerConnection, frame_bytes: []const u8) bool {
+        if (self.stream == null) return false;
+        if (self.secure) |*sec| {
+            var bound = sec.bind(&self.stream.?);
+            bound.writeAll(frame_bytes) catch {
+                self.disconnectWorker();
+                return false;
+            };
+            bound.flush() catch {
+                self.disconnectWorker();
+                return false;
+            };
+            return true;
+        }
+        self.stream.?.writeAll(frame_bytes) catch {
+            self.disconnectWorker();
+            return false;
+        };
+        return true;
+    }
+
     fn sendCommand(self: *PeerConnection, cmd: Command) bool {
         if (self.stream == null) return false;
         if (self.secure) |*sec| {
@@ -229,22 +583,112 @@ const PeerConnection = struct {
             // as one message.
             var bound = sec.bind(&self.stream.?);
             wire.writeCommand(&bound, cmd) catch {
-                self.disconnect();
+                self.disconnectWorker();
                 return false;
             };
             bound.flush() catch {
-                self.disconnect();
+                self.disconnectWorker();
                 return false;
             };
             return true;
         }
-        // wire.writeCommand takes an anytype writer with a `.writeAll` method;
-        // core.compat.net.Stream.writeAll requires `*Stream`, so pass by pointer.
         wire.writeCommand(&self.stream.?, cmd) catch {
-            self.disconnect();
+            self.disconnectWorker();
             return false;
         };
         return true;
+    }
+
+    fn workerLoop(self: *PeerConnection) void {
+        while (true) {
+            var should_stop = false;
+            var should_disconnect = false;
+            var is_dead = false;
+            var needs_sync = false;
+            var has_queued = false;
+            var target_ip: [4]u8 = self.mesh_ip;
+            var wake_seq: u32 = 0;
+
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                should_stop = self.stop_requested;
+                should_disconnect = self.disconnect_requested;
+                if (should_disconnect) self.disconnect_requested = false;
+                is_dead = self.is_dead;
+                needs_sync = self.needs_sync;
+                has_queued = self.queue.len > 0;
+                target_ip = self.real_addr orelse self.mesh_ip;
+                wake_seq = self.wake_futex.load(.acquire);
+            }
+
+            if (should_stop) {
+                self.disconnectWorker();
+                return;
+            }
+
+            if (should_disconnect or is_dead) {
+                self.disconnectWorker();
+                if (is_dead) {
+                    core.compat.Futex.timedWait(&self.wake_futex, wake_seq, 250_000_000);
+                    continue;
+                }
+            }
+
+            if (self.stream == null) {
+                if (needs_sync or has_queued) {
+                    _ = self.connectWorker(target_ip);
+                    if (self.stream == null) {
+                        core.compat.Futex.timedWait(&self.wake_futex, wake_seq, 250_000_000);
+                        continue;
+                    }
+                } else {
+                    core.compat.Futex.timedWait(&self.wake_futex, wake_seq, 250_000_000);
+                    continue;
+                }
+            }
+
+            // Consume needs_sync and run anti-entropy BEFORE draining queued frames.
+            {
+                self.mutex.lock();
+                needs_sync = self.needs_sync;
+                if (needs_sync) self.needs_sync = false;
+                target_ip = self.real_addr orelse self.mesh_ip;
+                self.mutex.unlock();
+            }
+            if (needs_sync and self.stream != null) {
+                self.cluster.runAntiEntropyForPeer(self, target_ip);
+                continue;
+            }
+
+            if (self.popFrame()) |frame_val| {
+                var frame = frame_val;
+                defer frame.deinit(self.cluster.allocator);
+
+                if (self.cluster.frameAuthorizedForPeer(self, &frame.auth)) {
+                    if (!self.sendRawFrameWorker(frame.wire_bytes)) {
+                        self.dropQueueAndMarkSync();
+                    }
+                }
+                continue;
+            }
+
+            // Queue is empty — re-check state under mutex and capture wake_seq
+            // before parking on futex so no enqueue/stop signal can be missed.
+            var park_seq: u32 = 0;
+            var should_park = false;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (!self.stop_requested and !self.disconnect_requested and !self.needs_sync and self.queue.len == 0) {
+                    park_seq = self.wake_futex.load(.acquire);
+                    should_park = true;
+                }
+            }
+            if (should_park) {
+                core.compat.Futex.timedWait(&self.wake_futex, park_seq, 250_000_000);
+            }
+        }
     }
 };
 
@@ -267,13 +711,15 @@ pub const Cluster = struct {
     swim: ?Swim.SwimProtocol,
     gossip_socket: ?Udp.UdpSocket,
 
-    // Active WormWire replication connections (keyed by mesh IP)
-    peers: std.AutoHashMap([4]u8, PeerConnection),
+    // Active WormWire replication workers (keyed by mesh IP, heap-allocated so
+    // map growth never invalidates worker pointers).
+    peers: std.AutoHashMap([4]u8, *PeerConnection),
     mutex: core.compat.Mutex,
 
     // Discovery thread
     discovery_thread: ?std.Thread,
     running: std.atomic.Value(bool),
+    shutting_down: std.atomic.Value(bool),
 
     // ── Presence deltas (#65) ──
     /// pubkey → last published SWIM state, diffed by the discovery loop's
@@ -317,20 +763,24 @@ pub const Cluster = struct {
             .membership = Membership.MembershipTable.init(allocator, 5000),
             .swim = null,
             .gossip_socket = null,
-            .peers = std.AutoHashMap([4]u8, PeerConnection).init(allocator),
+            .peers = std.AutoHashMap([4]u8, *PeerConnection).init(allocator),
             .mutex = .{},
             .discovery_thread = null,
             .running = std.atomic.Value(bool).init(false),
+            .shutting_down = std.atomic.Value(bool).init(false),
             .presence_cache = std.AutoHashMap([32]u8, Membership.PeerState).init(allocator),
             .last_presence_poll_ns = 0,
         };
     }
 
     pub fn deinit(self: *Cluster) void {
+        self.shutting_down.store(true, .release);
         self.stop();
         var iter = self.peers.iterator();
         while (iter.next()) |entry| {
-            entry.value_ptr.disconnect();
+            const peer = entry.value_ptr.*;
+            peer.deinit(self.allocator);
+            self.allocator.destroy(peer);
         }
         self.peers.deinit();
         self.presence_cache.deinit();
@@ -514,119 +964,233 @@ pub const Cluster = struct {
     }
 
     pub fn stop(self: *Cluster) void {
-        if (!self.running.load(.acquire)) return;
+        if (self.running.load(.acquire)) {
+            // Broadcast leave to peers before shutdown
+            if (self.swim) |*s| s.broadcastLeave();
 
-        // Broadcast leave to peers before shutdown
-        if (self.swim) |*s| s.broadcastLeave();
+            self.running.store(false, .release);
+            if (self.discovery_thread) |t| {
+                t.join();
+                self.discovery_thread = null;
+            }
 
-        self.running.store(false, .release);
-        if (self.discovery_thread) |t| {
-            t.join();
-            self.discovery_thread = null;
+            // Teardown WireGuard interface (Linux-only; see start()).
+            if (comptime builtin.os.tag == .linux) {
+                WgConfig.teardown(WgConfig.DEFAULT_IFNAME) catch {};
+            }
         }
 
-        // Teardown WireGuard interface (Linux-only; see start()).
-        if (comptime builtin.os.tag == .linux) {
-            WgConfig.teardown(WgConfig.DEFAULT_IFNAME) catch {};
-        }
+        // Always stop and join all peer workers (including peers created before
+        // or without `start()`, e.g. in tests) before sockets/state are freed.
+        self.stopAllPeerWorkers();
     }
 
-    /// Reconcile the peer map from SWIM membership, then for every peer
-    /// (alive or newly resurrected): connect + run anti-entropy if needed.
+    fn stopAllPeerWorkers(self: *Cluster) void {
+        var threads: std.ArrayListUnmanaged(std.Thread) = .empty;
+        defer threads.deinit(self.allocator);
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            var iter = self.peers.iterator();
+            while (iter.next()) |entry| {
+                const peer = entry.value_ptr.*;
+                peer.stop_atomic.store(true, .release);
+                {
+                    peer.mutex.lock();
+                    peer.stop_requested = true;
+                    if (peer.active_fd) |fd| core.compat.shutdownFd(fd);
+                    if (peer.probe_fd) |fd| core.compat.shutdownFd(fd);
+                    peer.wakeLocked();
+                    peer.mutex.unlock();
+                }
+                if (peer.worker_thread) |t| {
+                    peer.worker_thread = null;
+                    threads.append(self.allocator, t) catch {
+                        // OOM fallback: must still join before returning.
+                        self.mutex.unlock();
+                        t.join();
+                        self.mutex.lock();
+                    };
+                }
+            }
+        }
+
+        for (threads.items) |t| t.join();
+    }
+
+    /// Create a heap-allocated `PeerConnection` and spawn its background worker.
     /// Caller must hold `self.mutex`.
-    ///
-    /// Shared by `replicateWrite`, `replicateVinsert`, and `replicateVdelete`
-    /// so any replicable event can wake a dormant peer and trigger sync.
-    fn ensurePeersConnectedLocked(self: *Cluster) void {
-        // ── Reconcile peer map from SWIM ──
-        var swim_iter = self.membership.peers.iterator();
-        while (swim_iter.next()) |swim_entry| {
-            const swim_peer = swim_entry.value_ptr;
-            if (swim_peer.state != .alive) continue;
+    fn createPeerLocked(self: *Cluster, mesh_ip: [4]u8, real_addr: ?[4]u8) ?*PeerConnection {
+        const peer = self.allocator.create(PeerConnection) catch return null;
+        peer.* = PeerConnection.init(self, mesh_ip, real_addr);
+        self.peers.put(mesh_ip, peer) catch {
+            self.allocator.destroy(peer);
+            return null;
+        };
+        if (!self.shutting_down.load(.acquire)) {
+            peer.worker_thread = std.Thread.spawn(core.compat.thread_start, PeerConnection.workerLoop, .{peer}) catch |err| blk: {
+                std.log.err("cluster: failed to spawn peer worker: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+        }
+        return peer;
+    }
 
-            const real_addr: ?[4]u8 = if (swim_peer.gossip_endpoint) |ep| ep.addr else null;
+    const SwimPeerInfo = struct {
+        mesh_ip: [4]u8,
+        real_addr: ?[4]u8,
+    };
 
-            if (self.peers.getPtr(swim_peer.mesh_ip)) |pc| {
-                if (pc.is_dead) {
-                    pc.is_dead = false;
-                    pc.needs_sync = true;
-                    if (real_addr != null) pc.real_addr = real_addr;
+    /// Reconcile alive SWIM peers into `self.peers` and snapshot the current
+    /// list of `*PeerConnection` handles without holding any lock across I/O.
+    fn snapshotPeersAfterReconcile(
+        self: *Cluster,
+        out: *std.ArrayListUnmanaged(*PeerConnection),
+    ) void {
+        var swim_alive: std.ArrayListUnmanaged(SwimPeerInfo) = .empty;
+        defer swim_alive.deinit(self.allocator);
+        {
+            const zio = core.compat.io();
+            self.membership.lock.lockSharedUncancelable(zio);
+            defer self.membership.lock.unlockShared(zio);
+            var swim_iter = self.membership.peers.iterator();
+            while (swim_iter.next()) |swim_entry| {
+                const swim_peer = swim_entry.value_ptr;
+                if (swim_peer.state != .alive) continue;
+                const real_addr: ?[4]u8 = if (swim_peer.gossip_endpoint) |ep| ep.addr else null;
+                swim_alive.append(self.allocator, .{
+                    .mesh_ip = swim_peer.mesh_ip,
+                    .real_addr = real_addr,
+                }) catch break;
+            }
+        }
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        for (swim_alive.items) |sp| {
+            if (self.peers.get(sp.mesh_ip)) |pc| {
+                var resurrected = false;
+                {
+                    pc.mutex.lock();
+                    if (pc.is_dead) {
+                        pc.is_dead = false;
+                        pc.needs_sync = true;
+                        pc.reset_backoff = true;
+                        if (sp.real_addr != null) pc.real_addr = sp.real_addr;
+                        pc.wakeLocked();
+                        resurrected = true;
+                    }
+                    pc.mutex.unlock();
+                }
+                if (resurrected) {
                     var ip_buf: [15]u8 = undefined;
-                    const ip_str = WgIp.formatIp(swim_peer.mesh_ip, &ip_buf);
+                    const ip_str = WgIp.formatIp(sp.mesh_ip, &ip_buf);
                     std.log.info("cluster: peer alive again {s}", .{ip_str});
                 }
             } else {
-                self.peers.put(swim_peer.mesh_ip, PeerConnection{
-                    .mesh_ip = swim_peer.mesh_ip,
-                    .real_addr = real_addr,
-                    .stream = null,
-                    .last_connect_attempt_ns = 0,
-                    .needs_sync = true,
-                    .is_dead = false,
-                    .root_sync = .unknown,
-                    .root_sync_last_ms = 0,
-                    .root_sync_missing_ranges = 0,
-                }) catch {};
-                var ip_buf: [15]u8 = undefined;
-                const ip_str = WgIp.formatIp(swim_peer.mesh_ip, &ip_buf);
-                std.log.info("cluster: discovered peer from SWIM {s}", .{ip_str});
+                if (self.createPeerLocked(sp.mesh_ip, sp.real_addr) != null) {
+                    var ip_buf: [15]u8 = undefined;
+                    const ip_str = WgIp.formatIp(sp.mesh_ip, &ip_buf);
+                    std.log.info("cluster: discovered peer from SWIM {s}", .{ip_str});
+                }
             }
         }
 
-        // ── Connect + anti-entropy sync per peer ──
+        out.ensureUnusedCapacity(self.allocator, self.peers.count()) catch return;
         var iter = self.peers.iterator();
         while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            peer.connect(self);
+            out.appendAssumeCapacity(entry.value_ptr.*);
+        }
+    }
 
-            if (peer.needs_sync and peer.stream != null) {
-                peer.needs_sync = false;
-                // Sync sends run inside store iteration (shard locks held) and
-                // may only consult the delegated-trust cache — warm it here.
-                self.refreshDynamicTrust();
-                var ip_buf: [15]u8 = undefined;
-                const ip_str = WgIp.formatIp(peer.mesh_ip, &ip_buf);
-                std.log.info("cluster: anti-entropy sync starting for {s}", .{ip_str});
+    /// Run root anti-entropy (falling back to chunked shard-snapshot full sync)
+    /// for one peer. Executes exclusively on that peer's worker thread with no
+    /// `Cluster.mutex`, `shard.mutex`, or `NamespaceIndex.lock` held across I/O.
+    fn runAntiEntropyForPeer(self: *Cluster, peer: *PeerConnection, target_ip: [4]u8) void {
+        if (peer.stream == null or peer.stop_atomic.load(.acquire)) return;
 
-                var reg_snap = self.snapshotVectorRegistry();
-                defer reg_snap.deinit(self.allocator);
+        self.refreshDynamicTrust();
+        var ip_buf: [15]u8 = undefined;
+        const ip_str = WgIp.formatIp(peer.mesh_ip, &ip_buf);
+        std.log.info("cluster: anti-entropy sync starting for {s}", .{ip_str});
 
-                if (self.tryRootAntiEntropy(peer, reg_snap.items)) |result| {
-                    switch (result) {
-                        .healthy => {
-                            std.log.info("cluster: root sync healthy for {s}; full sync skipped", .{ip_str});
-                            continue;
-                        },
-                        .repaired => |stats| {
-                            std.log.info("cluster: root sync repaired {s} — {d} SET, {d} VINSERT, {d} bq-skipped", .{
-                                ip_str,
-                                stats.synced_set,
-                                stats.synced_vinsert,
-                                stats.skipped_bq,
-                            });
-                            continue;
-                        },
-                        .fallback => {},
-                    }
-                } else |err| {
-                    std.log.debug("cluster: root sync probe failed for {s}: {s}", .{ ip_str, @errorName(err) });
-                }
+        var reg_snap = self.snapshotVectorRegistry();
+        defer reg_snap.deinit(self.allocator);
 
-                var sync_ctx = FullSyncCtx{
-                    .cluster = self,
-                    .peer = peer,
-                    .reg_snap = reg_snap.items,
-                };
-                self.store.iterateAll(@ptrCast(&sync_ctx), fullSyncCallback);
+        if (self.tryRootAntiEntropy(peer, target_ip, reg_snap.items)) |result| {
+            switch (result) {
+                .healthy => {
+                    std.log.info("cluster: root sync healthy for {s}; full sync skipped", .{ip_str});
+                    return;
+                },
+                .repaired => |stats| {
+                    std.log.info("cluster: root sync repaired {s} — {d} SET, {d} VINSERT, {d} bq-skipped", .{
+                        ip_str,
+                        stats.synced_set,
+                        stats.synced_vinsert,
+                        stats.skipped_bq,
+                    });
+                    return;
+                },
+                .fallback => {},
+            }
+        } else |err| {
+            std.log.debug("cluster: root sync probe failed for {s}: {s}", .{ ip_str, @errorName(err) });
+        }
 
-                std.log.info("cluster: sync to {s} — {d} SET, {d} VINSERT, {d} bq-skipped", .{
-                    ip_str,
-                    sync_ctx.stats.synced_set,
-                    sync_ctx.stats.synced_vinsert,
-                    sync_ctx.stats.skipped_bq,
-                });
+        if (peer.stream == null or peer.stop_atomic.load(.acquire)) return;
+
+        const stats = self.fullSyncToPeer(peer, reg_snap.items);
+        std.log.info("cluster: sync to {s} — {d} SET, {d} VINSERT, {d} bq-skipped", .{
+            ip_str,
+            stats.synced_set,
+            stats.synced_vinsert,
+            stats.skipped_bq,
+        });
+    }
+
+    /// Chunked full-state sync: snapshots one store shard at a time, releasing
+    /// `shard.mutex` before any socket sends.
+    fn fullSyncToPeer(self: *Cluster, peer: *PeerConnection, reg_snap: []const RegSnap) SyncStats {
+        var stats: SyncStats = .{};
+        var chunk: std.ArrayListUnmanaged(Store.SnapshotEntry) = .empty;
+        defer chunk.deinit(self.allocator);
+
+        for (0..Store.shardCount()) |shard_idx| {
+            if (peer.stream == null or peer.stop_atomic.load(.acquire)) break;
+
+            chunk.clearRetainingCapacity();
+            self.store.snapshotShard(shard_idx, self.allocator, &chunk) catch |err| {
+                std.log.warn("cluster: shard {d} snapshot failed during full sync: {s}", .{ shard_idx, @errorName(err) });
+                peer.dropQueueAndMarkSync();
+                break;
+            };
+            defer Store.freeSnapshotEntries(self.allocator, chunk.items);
+
+            for (chunk.items) |entry| {
+                if (peer.stream == null or peer.stop_atomic.load(.acquire)) break;
+                self.sendStoreEntryToPeer(peer, reg_snap, entry.key, entry.value, entry.is_worm, &stats);
             }
         }
+
+        return stats;
+    }
+
+    fn frameAuthorizedForPeer(self: *const Cluster, peer: *const PeerConnection, auth: *const FrameAuth) bool {
+        return switch (auth.*) {
+            .unrestricted => true,
+            .authenticated_only => self.peerAuthenticated(peer),
+            .single_key => |k| self.peerMayReceive(peer, k, true),
+            .multi_key => |ks| blk: {
+                for (ks) |k| {
+                    if (!self.peerMayReceive(peer, k, true)) break :blk false;
+                }
+                break :blk true;
+            },
+        };
     }
 
     // ── Outbound authorization ──────────────────────────────────────────
@@ -690,18 +1254,6 @@ pub const Cluster = struct {
         return reg_snap;
     }
 
-    const FullSyncCtx = struct {
-        cluster: *Cluster,
-        peer: *PeerConnection,
-        reg_snap: []const RegSnap,
-        stats: SyncStats = .{},
-    };
-
-    fn fullSyncCallback(raw_ctx: *anyopaque, key: []const u8, value: []const u8, is_worm: bool) void {
-        const ctx: *FullSyncCtx = @ptrCast(@alignCast(raw_ctx));
-        ctx.cluster.sendStoreEntryToPeer(ctx.peer, ctx.reg_snap, key, value, is_worm, &ctx.stats);
-    }
-
     fn matchNamespace(reg_snap: []const RegSnap, key: []const u8) ?*const RegSnap {
         for (reg_snap) |*r| {
             if (std.mem.startsWith(u8, key, r.prefix)) return r;
@@ -718,9 +1270,7 @@ pub const Cluster = struct {
         is_worm: bool,
         stats: *SyncStats,
     ) void {
-        // Outbound scope: a foreign-org peer only receives keys its grants
-        // cover. Runs inside the store iteration (shard locks held), so this
-        // is a cache-only check.
+        // Outbound scope: a foreign-org peer only receives keys its grants cover.
         if (!self.peerMayReceive(peer, key, false)) return;
         const BQ_PREFIX = "bq:";
         if (std.mem.startsWith(u8, key, BQ_PREFIX)) {
@@ -731,24 +1281,38 @@ pub const Cluster = struct {
             }
         }
 
+        // Snapshot vector metadata under `r.idx.lock` and release the lock
+        // BEFORE performing any network send.
+        var vinsert_meta: ?struct {
+            namespace: []const u8,
+            metric: []const u8,
+            timestamp: u64,
+        } = null;
         if (matchNamespace(reg_snap, key)) |r| {
             r.idx.lock.lockShared();
             defer r.idx.lock.unlockShared();
 
             if (r.idx.nodeIdFor(key)) |node_id| {
-                const ts = r.idx.timestamps.items[node_id];
-                if (peer.sendCommand(.{ .vinsert = .{
-                    .key = key,
-                    .vector = value,
-                    .worm = is_worm,
+                vinsert_meta = .{
                     .namespace = r.prefix,
                     .metric = r.idx.metric.name(),
-                    .timestamp = ts,
-                } })) {
-                    stats.synced_vinsert += 1;
-                }
-                return;
+                    .timestamp = r.idx.timestamps.items[node_id],
+                };
             }
+        }
+
+        if (vinsert_meta) |meta| {
+            if (peer.sendCommand(.{ .vinsert = .{
+                .key = key,
+                .vector = value,
+                .worm = is_worm,
+                .namespace = meta.namespace,
+                .metric = meta.metric,
+                .timestamp = meta.timestamp,
+            } })) {
+                stats.synced_vinsert += 1;
+            }
+            return;
         }
 
         if (peer.sendCommand(.{ .set = .{
@@ -769,17 +1333,20 @@ pub const Cluster = struct {
     fn tryRootAntiEntropy(
         self: *Cluster,
         peer: *PeerConnection,
+        target_ip: [4]u8,
         reg_snap: []const RegSnap,
     ) !RootAntiEntropyResult {
         const prefix = "";
         const local = try prefix_root.compute(self.allocator, self.store, prefix, 0);
-        const remote = try self.requestPeerPrefixRoot(peer, prefix, 0);
+        const remote = try self.requestPeerPrefixRoot(peer, target_ip, prefix, 0);
         const now_ms: u64 = @intCast(core.compat.nowMs());
 
         if (local.entry_count == remote.entry_count and std.mem.eql(u8, local.root[0..], remote.root[0..])) {
+            peer.mutex.lock();
             peer.root_sync = .healthy;
             peer.root_sync_last_ms = now_ms;
             peer.root_sync_missing_ranges = 0;
+            peer.mutex.unlock();
             return .healthy;
         }
 
@@ -789,27 +1356,35 @@ pub const Cluster = struct {
                 const results = try self.store.scanPrefixFirst(prefix, 0, self.allocator);
                 defer freeScanResults(self.allocator, results);
                 if (remote.entry_count > results.len) {
+                    peer.mutex.lock();
                     peer.root_sync = .unknown;
                     peer.root_sync_last_ms = now_ms;
                     peer.root_sync_missing_ranges = 0;
+                    peer.mutex.unlock();
                     return .fallback;
                 }
 
                 var stats: SyncStats = .{};
                 for (results[remote.entry_count..]) |r| {
+                    if (peer.stream == null or peer.stop_atomic.load(.acquire)) break;
                     self.sendStoreEntryToPeer(peer, reg_snap, r.key, r.value, r.is_worm, &stats);
                 }
 
+                peer.mutex.lock();
                 peer.root_sync = .behind;
                 peer.root_sync_last_ms = now_ms;
                 peer.root_sync_missing_ranges = 1;
+                peer.mutex.unlock();
                 return RootAntiEntropyResult{ .repaired = stats };
             }
         }
 
-        peer.root_sync = if (remote.entry_count > local.entry_count) .ahead else .diverged;
+        const state: RootSyncState = if (remote.entry_count > local.entry_count) .ahead else .diverged;
+        peer.mutex.lock();
+        peer.root_sync = state;
         peer.root_sync_last_ms = now_ms;
-        peer.root_sync_missing_ranges = if (peer.root_sync == .diverged) 1 else 0;
+        peer.root_sync_missing_ranges = if (state == .diverged) 1 else 0;
+        peer.mutex.unlock();
         return .fallback;
     }
 
@@ -821,13 +1396,29 @@ pub const Cluster = struct {
     fn requestPeerPrefixRoot(
         self: *Cluster,
         peer: *PeerConnection,
+        target_ip: [4]u8,
         prefix: []const u8,
         first_limit: usize,
     ) !PeerRootSummary {
-        const ip = peer.real_addr orelse peer.mesh_ip;
-        const addr = core.compat.net.Address.initIp4(ip, self.config.peer_port);
-        var stream = try core.compat.net.tcpConnectToAddress(addr);
+        const addr = core.compat.net.Address.initIp4(target_ip, self.config.peer_port);
+        var stream = try core.compat.net.tcpConnectToAddressTimeout(
+            addr,
+            PEER_CONNECT_TIMEOUT_MS,
+            &peer.stop_atomic,
+        );
         defer stream.close();
+
+        {
+            peer.mutex.lock();
+            defer peer.mutex.unlock();
+            if (peer.stop_requested or peer.is_dead) return error.Canceled;
+            peer.probe_fd = stream.getHandle();
+        }
+        defer {
+            peer.mutex.lock();
+            peer.probe_fd = null;
+            peer.mutex.unlock();
+        }
 
         if (comptime builtin.os.tag == .linux) {
             const timeval = std.posix.timeval{ .sec = 2, .usec = 0 };
@@ -958,9 +1549,13 @@ pub const Cluster = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             for (mesh_ips.items) |mip| {
-                if (self.peers.getPtr(mip)) |pc| {
-                    if (pc.is_dead) continue;
-                    try targets.append(allocator, pc.real_addr orelse mip);
+                if (self.peers.get(mip)) |pc| {
+                    pc.mutex.lock();
+                    const dead = pc.is_dead;
+                    const real = pc.real_addr;
+                    pc.mutex.unlock();
+                    if (dead) continue;
+                    try targets.append(allocator, real orelse mip);
                 } else {
                     try targets.append(allocator, mip);
                 }
@@ -1112,44 +1707,53 @@ pub const Cluster = struct {
         }
     }
 
-    /// Replicate a SET to all alive peers via WormWire.
-    /// Also triggers anti-entropy full-state sync on newly connected peers.
-    pub fn replicateWrite(self: *Cluster, key: []const u8, value: []const u8, is_worm: bool) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    /// Enqueue a pre-encoded WormWire command onto every non-dead peer's
+    /// bounded FIFO queue without holding `Cluster.mutex` across I/O.
+    fn enqueueToAllPeers(
+        self: *Cluster,
+        cmd: Command,
+        auth_spec: FrameAuthSpec,
+        require_connected_and_auth: bool,
+    ) !usize {
+        var peers_snap: std.ArrayListUnmanaged(*PeerConnection) = .empty;
+        defer peers_snap.deinit(self.allocator);
+        self.snapshotPeersAfterReconcile(&peers_snap);
+        if (peers_snap.items.len == 0) return 0;
 
-        self.ensurePeersConnectedLocked();
+        var buf_writer = AllocBufWriter{ .allocator = self.allocator };
+        defer buf_writer.deinit();
+        try wire.writeCommand(&buf_writer, cmd);
 
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerMayReceive(peer, key, true)) continue;
-            _ = peer.sendCommand(.{ .set = .{
-                .key = key,
-                .value = value,
-                .worm = is_worm,
-            } });
+        var enqueued: usize = 0;
+        for (peers_snap.items) |peer| {
+            if (peer.enqueueFrame(buf_writer.list.items, auth_spec, require_connected_and_auth)) {
+                enqueued += 1;
+            }
         }
+        return enqueued;
+    }
+
+    /// Replicate a SET to all alive peers via WormWire (async per-peer queue).
+    pub fn replicateWrite(self: *Cluster, key: []const u8, value: []const u8, is_worm: bool) !void {
+        _ = try self.enqueueToAllPeers(
+            .{ .set = .{ .key = key, .value = value, .worm = is_worm } },
+            .{ .single_key = key },
+            false,
+        );
     }
 
     /// Replicate a VINSERT to all alive peers. Carries vector bytes +
     /// metric + origin timestamp so peers update store + BQ + HNSW as a
-    /// single unit. Triggers anti-entropy sync if a peer needs it.
+    /// single unit.
     pub fn replicateVinsert(
         self: *Cluster,
         params: Command.VinsertParams,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        self.ensurePeersConnectedLocked();
-
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerMayReceive(peer, params.key, true)) continue;
-            _ = peer.sendCommand(.{ .vinsert = params });
-        }
+        _ = try self.enqueueToAllPeers(
+            .{ .vinsert = params },
+            .{ .single_key = params.key },
+            false,
+        );
     }
 
     /// Replicate a VBULKINSERT to all alive peers. Best-effort — individual
@@ -1158,17 +1762,11 @@ pub const Cluster = struct {
         self: *Cluster,
         params: Command.VbulkinsertParams,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        self.ensurePeersConnectedLocked();
-
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerMayReceiveAll(peer, params.items)) continue;
-            _ = peer.sendCommand(.{ .vbulkinsert = params });
-        }
+        _ = try self.enqueueToAllPeers(
+            .{ .vbulkinsert = params },
+            .{ .multi_items = params.items },
+            false,
+        );
     }
 
     /// Replicate a VDELETE to all alive peers.
@@ -1177,17 +1775,11 @@ pub const Cluster = struct {
         key: []const u8,
         namespace: []const u8,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        self.ensurePeersConnectedLocked();
-
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerMayReceive(peer, key, true)) continue;
-            _ = peer.sendCommand(.{ .vdelete = .{ .key = key, .namespace = namespace } });
-        }
+        _ = try self.enqueueToAllPeers(
+            .{ .vdelete = .{ .key = key, .namespace = namespace } },
+            .{ .single_key = key },
+            false,
+        );
     }
 
     /// Ask currently connected/alive peers to countersign an append-log
@@ -1198,66 +1790,39 @@ pub const Cluster = struct {
         log_id: []const u8,
         checkpoint_hash_hex: []const u8,
     ) !usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        self.ensurePeersConnectedLocked();
-
-        var requested: usize = 0;
         var args = [_][]const u8{ log_id, checkpoint_hash_hex };
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerAuthenticated(peer)) continue;
-            if (peer.sendCommand(.{ .exec = .{
+        return self.enqueueToAllPeers(
+            .{ .exec = .{
                 .procedure = "append_log_witness",
                 .args = args[0..],
-            } })) {
-                requested += 1;
-            }
-        }
-        return requested;
+            } },
+            .authenticated_only,
+            true,
+        );
     }
 
     /// Replicate a RaBitQ params install (centroid + rotation) to all
     /// alive peers. Issued by `EXEC vrabitq` *before* its re-encode pass
     /// streams the per-vector bq:* SETs, so peers have the params in
-    /// hand when the encoded entries arrive on the same connection (TCP
-    /// preserves ordering per peer).
-    ///
-    /// The frame is large (d=128: 64 KiB; d=1536: ~9 MiB) but one-shot
-    /// per namespace per `vrabitq` invocation. The same anti-entropy
-    /// reconnect logic that other replicate paths rely on covers peers
-    /// that drop mid-broadcast — the next vrabitq run will resend.
+    /// hand when the encoded entries arrive on the same per-peer FIFO queue.
     pub fn replicateVrabitqInstall(
         self: *Cluster,
         params: Command.VrabitqInstallParams,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        self.ensurePeersConnectedLocked();
-
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            if (!self.peerMayReceive(peer, params.namespace, true)) continue;
-            _ = peer.sendCommand(.{ .vrabitq_install = params });
-        }
+        _ = try self.enqueueToAllPeers(
+            .{ .vrabitq_install = params },
+            .{ .single_key = params.namespace },
+            false,
+        );
     }
 
-    /// Replicate a DEL to all alive peers via WormWire.
+    /// Replicate a DEL to all alive peers via WormWire (async per-peer queue).
     pub fn replicateDelete(self: *Cluster, key: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        var iter = self.peers.iterator();
-        while (iter.next()) |entry| {
-            var peer = entry.value_ptr;
-            peer.connect(self);
-            if (!self.peerMayReceive(peer, key, true)) continue;
-            _ = peer.sendCommand(.{ .delete = key });
-        }
+        _ = try self.enqueueToAllPeers(
+            .{ .delete = key },
+            .{ .single_key = key },
+            false,
+        );
     }
 
     pub fn handleReplicatedWrite(self: *Cluster, key: []const u8, value: []const u8, is_worm: bool) !void {
@@ -1274,7 +1839,11 @@ pub const Cluster = struct {
         var proof_last_verified_ms: u64 = 0;
         var peer_iter = self.peers.iterator();
         while (peer_iter.next()) |entry| {
-            proof_last_verified_ms = @max(proof_last_verified_ms, entry.value_ptr.root_sync_last_ms);
+            const pc = entry.value_ptr.*;
+            pc.mutex.lock();
+            const last_ms = pc.root_sync_last_ms;
+            pc.mutex.unlock();
+            proof_last_verified_ms = @max(proof_last_verified_ms, last_ms);
         }
 
         return .{
@@ -1304,6 +1873,28 @@ pub const Cluster = struct {
     ///   wormwire=connected|disconnected
     ///   ---
     pub fn peerList(self: *Cluster, allocator: std.mem.Allocator) ![]const u8 {
+        const PeerListSnap = struct {
+            mesh_ip: [4]u8,
+            state: Membership.PeerState,
+            gossip_endpoint: ?messages.Endpoint,
+        };
+        var membership_snap: std.ArrayListUnmanaged(PeerListSnap) = .empty;
+        defer membership_snap.deinit(allocator);
+        {
+            const zio = core.compat.io();
+            self.membership.lock.lockSharedUncancelable(zio);
+            defer self.membership.lock.unlockShared(zio);
+            var iter = self.membership.peers.iterator();
+            while (iter.next()) |entry| {
+                const peer = entry.value_ptr;
+                try membership_snap.append(allocator, .{
+                    .mesh_ip = peer.mesh_ip,
+                    .state = peer.state,
+                    .gossip_endpoint = peer.gossip_endpoint,
+                });
+            }
+        }
+
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -1317,11 +1908,7 @@ pub const Cluster = struct {
         try buf.print(allocator, "self_port={d}\n", .{self.config.peer_port});
         try buf.appendSlice(allocator, "---\n");
 
-        // Iterate SWIM membership table
-        var iter = self.membership.peers.iterator();
-        while (iter.next()) |entry| {
-            const peer = entry.value_ptr;
-
+        for (membership_snap.items) |peer| {
             try buf.print(allocator, "mesh_ip={d}.{d}.{d}.{d}\n", .{
                 peer.mesh_ip[0], peer.mesh_ip[1], peer.mesh_ip[2], peer.mesh_ip[3],
             });
@@ -1341,16 +1928,20 @@ pub const Cluster = struct {
             }
 
             // Check if we have an active WormWire TCP connection to this peer
-            const has_conn = if (self.peers.getPtr(peer.mesh_ip)) |pc|
-                pc.stream != null
-            else
-                false;
-            try buf.print(allocator, "wormwire={s}\n", .{if (has_conn) "connected" else "disconnected"});
-            if (self.peers.getPtr(peer.mesh_ip)) |pc| {
-                try buf.print(allocator, "root_sync={s}\n", .{pc.root_sync.name()});
-                try buf.print(allocator, "root_sync_last_ms={d}\n", .{pc.root_sync_last_ms});
-                try buf.print(allocator, "root_sync_missing_ranges={d}\n", .{pc.root_sync_missing_ranges});
+            if (self.peers.get(peer.mesh_ip)) |pc| {
+                pc.mutex.lock();
+                const has_conn = pc.connected;
+                const root_sync_name = pc.root_sync.name();
+                const root_sync_last_ms = pc.root_sync_last_ms;
+                const root_sync_missing = pc.root_sync_missing_ranges;
+                pc.mutex.unlock();
+
+                try buf.print(allocator, "wormwire={s}\n", .{if (has_conn) "connected" else "disconnected"});
+                try buf.print(allocator, "root_sync={s}\n", .{root_sync_name});
+                try buf.print(allocator, "root_sync_last_ms={d}\n", .{root_sync_last_ms});
+                try buf.print(allocator, "root_sync_missing_ranges={d}\n", .{root_sync_missing});
             } else {
+                try buf.appendSlice(allocator, "wormwire=disconnected\n");
                 try buf.appendSlice(allocator, "root_sync=unknown\n");
                 try buf.appendSlice(allocator, "root_sync_last_ms=0\n");
                 try buf.appendSlice(allocator, "root_sync_missing_ranges=0\n");
@@ -1383,26 +1974,18 @@ pub const Cluster = struct {
         // This is the address SWIM actually received messages from — the real route.
         const real_addr: ?[4]u8 = if (peer.gossip_endpoint) |ep| ep.addr else null;
 
-        if (!self.peers.contains(peer_mesh_ip)) {
-            self.peers.put(peer_mesh_ip, PeerConnection{
-                .mesh_ip = peer_mesh_ip,
-                .real_addr = real_addr,
-                .stream = null,
-                .last_connect_attempt_ns = 0,
-                .needs_sync = true,
-                .is_dead = false,
-                .root_sync = .unknown,
-                .root_sync_last_ms = 0,
-                .root_sync_missing_ranges = 0,
-            }) catch {};
+        if (self.peers.get(peer_mesh_ip)) |conn| {
+            // Peer returning after death — clear dead flag, update address, and wake worker.
+            conn.mutex.lock();
+            conn.is_dead = false;
+            conn.needs_sync = true;
+            conn.reset_backoff = true;
+            conn.root_sync = .unknown;
+            if (real_addr != null) conn.real_addr = real_addr;
+            conn.wakeLocked();
+            conn.mutex.unlock();
         } else {
-            // Peer returning after death — clear dead flag and update address
-            if (self.peers.getPtr(peer_mesh_ip)) |conn| {
-                conn.is_dead = false;
-                conn.needs_sync = true;
-                conn.root_sync = .unknown;
-                if (real_addr != null) conn.real_addr = real_addr;
-            }
+            _ = self.createPeerLocked(peer_mesh_ip, real_addr);
         }
 
         if (real_addr) |ra| {
@@ -1436,13 +2019,18 @@ pub const Cluster = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Disconnect but keep in the map — when replicateWrite attempts
-        // reconnect and succeeds, needs_sync will trigger anti-entropy.
-        if (self.peers.getPtr(peer_mesh_ip)) |p| {
-            p.disconnect();
+        // Signal worker to disconnect but keep peer in the map — when it
+        // rejoins and reconnects, needs_sync will trigger anti-entropy.
+        if (self.peers.get(peer_mesh_ip)) |p| {
+            p.mutex.lock();
             p.is_dead = true;
-            // Reset connect backoff so we retry promptly when peer returns
-            p.last_connect_attempt_ns = 0;
+            p.disconnect_requested = true;
+            p.reset_backoff = true;
+            p.queue.clear(self.allocator);
+            if (p.active_fd) |fd| core.compat.shutdownFd(fd);
+            if (p.probe_fd) |fd| core.compat.shutdownFd(fd);
+            p.wakeLocked();
+            p.mutex.unlock();
         }
 
         // Presence delta: record dead in the diff cache (no duplicate emit
@@ -1468,8 +2056,12 @@ pub const Cluster = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.peers.getPtr(peer_mesh_ip)) |conn| {
+        if (self.peers.get(peer_mesh_ip)) |conn| {
+            conn.mutex.lock();
             conn.real_addr = endpoint.addr;
+            conn.reset_backoff = true;
+            conn.wakeLocked();
+            conn.mutex.unlock();
             var ip_buf: [15]u8 = undefined;
             const ip_str = WgIp.formatIp(endpoint.addr, &ip_buf);
             std.log.info("cluster: peer punched, real IP = {s}:{d}", .{ ip_str, endpoint.port });
@@ -1661,3 +2253,459 @@ fn parseIpv4(ip_str: []const u8) ?[4]u8 {
     result[3] = @intCast(current);
     return result;
 }
+
+// ── Unit & regression tests for async per-peer replication workers ──
+
+test "async peer worker: stalled TCP peer does not block replicateWrite, status, or peerList" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+
+    // Stalled TCP listener: accepts connections and never reads any bytes.
+    const listen_addr = try core.compat.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const port = listener.getPort();
+
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    var cluster = Cluster.init(testing.allocator, &store, &bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-test-nonexistent-stalled-peer",
+    });
+    defer cluster.deinit();
+
+    // Register a peer pointing to our stalled listener.
+    const mesh_ip = [4]u8{ 10, 99, 0, 2 };
+    {
+        cluster.mutex.lock();
+        defer cluster.mutex.unlock();
+        _ = cluster.createPeerLocked(mesh_ip, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+    }
+
+    // Accept the worker's TCP connection in the background and stall without reading.
+    var accepted_conn = try listener.accept();
+    defer accepted_conn.stream.close();
+
+    // Burst writes (large enough to fill kernel socket buffers if synchronous)
+    // and verify every replicateWrite + status + peerList returns immediately.
+    const payload = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'A');
+
+    var max_write_ns: i128 = 0;
+    for (0..64) |i| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "stalled:k:{d}", .{i});
+        const t0 = core.compat.nowNs();
+        try cluster.replicateWrite(key, payload, false);
+        const dt = core.compat.nowNs() - t0;
+        if (dt > max_write_ns) max_write_ns = dt;
+    }
+    // Every replicateWrite must complete well under 50ms (never 2000ms socket timeout).
+    try testing.expect(max_write_ns < 50_000_000);
+
+    const t_status0 = core.compat.nowNs();
+    const st = cluster.status();
+    const dt_status = core.compat.nowNs() - t_status0;
+    try testing.expectEqual(@as(usize, 1), st.connected_peers);
+    try testing.expect(dt_status < 50_000_000);
+
+    const t_list0 = core.compat.nowNs();
+    const list_text = try cluster.peerList(testing.allocator);
+    defer testing.allocator.free(list_text);
+    const dt_list = core.compat.nowNs() - t_list0;
+    try testing.expect(dt_list < 50_000_000);
+
+    // Explicit stop must join the stalled worker cleanly without hanging.
+    const t_stop0 = core.compat.nowNs();
+    cluster.stop();
+    const dt_stop = core.compat.nowNs() - t_stop0;
+    try testing.expect(dt_stop < 1_000_000_000);
+}
+
+test "async peer worker: FIFO preserves VRABITQ_INSTALL before subsequent bq:* SET frames" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try core.compat.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const port = listener.getPort();
+
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    var cluster = Cluster.init(testing.allocator, &store, &bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-test-nonexistent-fifo-peer",
+    });
+    defer cluster.deinit();
+
+    const ReceiverCtx = struct {
+        listener: *core.compat.net.ServerCompat,
+        allocator: std.mem.Allocator,
+        received_vrabitq_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        received_bq1_second: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        received_bq2_third: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(ctx: *@This()) void {
+            defer ctx.done.store(true, .release);
+            var conn = ctx.listener.accept() catch return;
+            defer conn.stream.close();
+
+            var magic: [2]u8 = undefined;
+            readExactFromStream(&conn.stream, &magic) catch return;
+            if (!std.mem.eql(u8, &magic, &wire.REPL_MAGIC)) return;
+
+            // Accept and close the one-shot root-sync probe so anti-entropy
+            // immediately falls back to (empty) full sync and drains the FIFO queue.
+            if (ctx.listener.accept()) |probe| {
+                var probe_stream = probe.stream;
+                probe_stream.close();
+            } else |_| {}
+
+            // Read frames in order: expect vrabitq_install, then bq:vec:demo:1, then bq:vec:demo:2.
+            var seen_vrabitq = false;
+            var seen_bq1 = false;
+            for (0..8) |_| {
+                const cmd = wire.readFrameAlloc(&conn.stream, ctx.allocator) catch break;
+                defer protocol.deinitCommand(ctx.allocator, cmd);
+                switch (cmd) {
+                    .vrabitq_install => |p| {
+                        if (std.mem.eql(u8, p.namespace, "vec:demo:") and !seen_bq1) {
+                            seen_vrabitq = true;
+                            ctx.received_vrabitq_first.store(true, .release);
+                        }
+                    },
+                    .set => |p| {
+                        if (std.mem.eql(u8, p.key, "bq:vec:demo:1") and seen_vrabitq) {
+                            seen_bq1 = true;
+                            ctx.received_bq1_second.store(true, .release);
+                        } else if (std.mem.eql(u8, p.key, "bq:vec:demo:2") and seen_bq1) {
+                            ctx.received_bq2_third.store(true, .release);
+                            return;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    };
+
+    var rx = ReceiverCtx{ .listener = &listener, .allocator = testing.allocator };
+    const rx_thread = try std.Thread.spawn(core.compat.thread_start, ReceiverCtx.run, .{&rx});
+    defer rx_thread.join();
+
+    const mesh_ip = [4]u8{ 10, 99, 0, 3 };
+    var peer_ptr: *PeerConnection = undefined;
+    {
+        cluster.mutex.lock();
+        defer cluster.mutex.unlock();
+        peer_ptr = cluster.createPeerLocked(mesh_ip, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+        // Skip anti-entropy probe in this FIFO test (listener accepts one connection).
+        peer_ptr.mutex.lock();
+        peer_ptr.needs_sync = false;
+        peer_ptr.mutex.unlock();
+    }
+
+    // Enqueue VRABITQ_INSTALL followed immediately by bq:* SET frames on the same peer queue.
+    const dim: u32 = 4;
+    const centroid_f32 = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const rotation_f32 = [_]f32{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    try cluster.replicateVrabitqInstall(.{
+        .namespace = "vec:demo:",
+        .dim = dim,
+        .seed = 42,
+        .centroid = std.mem.sliceAsBytes(&centroid_f32),
+        .rotation = std.mem.sliceAsBytes(&rotation_f32),
+    });
+    try cluster.replicateWrite("bq:vec:demo:1", "code1", false);
+    try cluster.replicateWrite("bq:vec:demo:2", "code2", false);
+
+    // Wait up to 2s for receiver to observe all three frames in exact order.
+    const deadline = core.compat.nowNs() + 2_000_000_000;
+    while (!rx.done.load(.acquire) and core.compat.nowNs() < deadline) {
+        core.compat.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    cluster.stop();
+    try testing.expect(rx.received_vrabitq_first.load(.acquire));
+    try testing.expect(rx.received_bq1_second.load(.acquire));
+    try testing.expect(rx.received_bq2_third.load(.acquire));
+}
+
+test "async peer worker: queue overflow drops entries, marks needs_sync, and never blocks" {
+    const testing = std.testing;
+
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    var cluster = Cluster.init(testing.allocator, &store, &bus, .{
+        .peer_port = 1, // closed/unreachable port
+        .config_dir = "/tmp/wormdb-test-nonexistent-overflow-peer",
+    });
+    defer cluster.deinit();
+
+    // Prevent spawning a worker thread so we can inspect deterministic queue overflow state.
+    cluster.shutting_down.store(true, .release);
+
+    const mesh_ip = [4]u8{ 10, 99, 0, 4 };
+    var peer_ptr: *PeerConnection = undefined;
+    {
+        cluster.mutex.lock();
+        defer cluster.mutex.unlock();
+        peer_ptr = cluster.createPeerLocked(mesh_ip, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+        peer_ptr.mutex.lock();
+        peer_ptr.needs_sync = false;
+        peer_ptr.max_queue_entries = 3;
+        peer_ptr.max_queue_bytes = 256;
+        peer_ptr.mutex.unlock();
+    }
+
+    // 3 small writes fit within bounds.
+    try cluster.replicateWrite("k1", "v1", false);
+    try cluster.replicateWrite("k2", "v2", false);
+    try cluster.replicateWrite("k3", "v3", false);
+    {
+        peer_ptr.mutex.lock();
+        defer peer_ptr.mutex.unlock();
+        try testing.expectEqual(@as(usize, 3), peer_ptr.queue.len);
+        try testing.expect(!peer_ptr.needs_sync);
+    }
+
+    // 4th write overflows entry count: queue is cleared and needs_sync becomes true.
+    try cluster.replicateWrite("k4", "v4", false);
+    {
+        peer_ptr.mutex.lock();
+        defer peer_ptr.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), peer_ptr.queue.len);
+        try testing.expectEqual(@as(usize, 0), peer_ptr.queue.bytes);
+        try testing.expect(peer_ptr.needs_sync);
+        peer_ptr.needs_sync = false;
+    }
+
+    // Oversized frame exceeding byte budget also triggers overflow without blocking.
+    const big_val = try testing.allocator.alloc(u8, 512);
+    defer testing.allocator.free(big_val);
+    @memset(big_val, 'X');
+    try cluster.replicateWrite("big", big_val, false);
+    {
+        peer_ptr.mutex.lock();
+        defer peer_ptr.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), peer_ptr.queue.len);
+        try testing.expect(peer_ptr.needs_sync);
+    }
+}
+
+test "async peer worker: full-sync fallback does not block concurrent Store.get or Store.set" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try core.compat.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const port = listener.getPort();
+
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    // Populate store across shards with large enough values so a stalled peer
+    // socket blocks mid-full-sync on send().
+    const val_buf = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(val_buf);
+    @memset(val_buf, 'Z');
+    for (0..256) |i| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "sync:key:{d}", .{i});
+        try store.set(key, val_buf, false);
+    }
+
+    var cluster = Cluster.init(testing.allocator, &store, &bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-test-nonexistent-fullsync",
+    });
+    defer cluster.deinit();
+
+    // Accept the replication connection (and any root-sync probe) and stall.
+    const Staller = struct {
+        listener: *core.compat.net.ServerCompat,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        accepted_first: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            var conn1 = self.listener.accept() catch return;
+            defer conn1.stream.close();
+            self.accepted_first.store(true, .release);
+            // If worker opens a root-sync probe, accept and close it immediately so
+            // worker falls back to fullSyncToPeer on conn1 (which never reads!).
+            var conn2 = self.listener.accept() catch {
+                while (!self.stop.load(.acquire)) core.compat.io().sleep(.fromMilliseconds(5), .awake) catch {};
+                return;
+            };
+            conn2.stream.close();
+            while (!self.stop.load(.acquire)) {
+                core.compat.io().sleep(.fromMilliseconds(5), .awake) catch {};
+            }
+        }
+    };
+
+    var staller = Staller{ .listener = &listener };
+    const stall_thread = try std.Thread.spawn(core.compat.thread_start, Staller.run, .{&staller});
+    defer {
+        staller.stop.store(true, .release);
+        // Unblock accept() if staller is still waiting for conn2.
+        if (core.compat.net.tcpConnectToAddress(core.compat.net.Address.initIp4(.{ 127, 0, 0, 1 }, port))) |s| {
+            var sm = s;
+            sm.close();
+        } else |_| {}
+        stall_thread.join();
+    }
+
+    const mesh_ip = [4]u8{ 10, 99, 0, 5 };
+    {
+        cluster.mutex.lock();
+        defer cluster.mutex.unlock();
+        _ = cluster.createPeerLocked(mesh_ip, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+    }
+
+    // Wait for worker to connect and start full-sync.
+    const deadline = core.compat.nowNs() + 2_000_000_000;
+    while (!staller.accepted_first.load(.acquire) and core.compat.nowNs() < deadline) {
+        core.compat.io().sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    core.compat.io().sleep(.fromMilliseconds(20), .awake) catch {};
+
+    // Concurrent Store.get and Store.set across shards must NOT stall while
+    // fullSyncToPeer is blocked writing to the stalled peer socket.
+    var max_op_ns: i128 = 0;
+    for (0..64) |i| {
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "sync:key:{d}", .{i});
+        const t0 = core.compat.nowNs();
+        try testing.expect(store.get(key) != null);
+        try store.set(key, "updated", false);
+        const dt = core.compat.nowNs() - t0;
+        if (dt > max_op_ns) max_op_ns = dt;
+    }
+    try testing.expect(max_op_ns < 50_000_000);
+
+    cluster.stop();
+}
+
+test "async peer worker: requestCheckpointWitnesses returns accurate counts" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try core.compat.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const port = listener.getPort();
+
+    var store = try Store.init(testing.allocator, .{ .persistence = .none });
+    defer store.deinit();
+    var bus = EventBus.init(testing.allocator);
+    defer bus.deinit();
+
+    var cluster = Cluster.init(testing.allocator, &store, &bus, .{
+        .peer_port = port,
+        .config_dir = "/tmp/wormdb-test-nonexistent-witness",
+    });
+    defer cluster.deinit();
+
+    const WitnessRx = struct {
+        listener: *core.compat.net.ServerCompat,
+        allocator: std.mem.Allocator,
+        received_witness_exec: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            var conn = self.listener.accept() catch return;
+            defer conn.stream.close();
+            var magic: [2]u8 = undefined;
+            readExactFromStream(&conn.stream, &magic) catch return;
+            // Accept and close the one-shot root-sync probe so anti-entropy completes immediately.
+            if (self.listener.accept()) |probe| {
+                var probe_stream = probe.stream;
+                probe_stream.close();
+            } else |_| {}
+            const cmd = wire.readFrameAlloc(&conn.stream, self.allocator) catch return;
+            defer protocol.deinitCommand(self.allocator, cmd);
+            switch (cmd) {
+                .exec => |e| {
+                    if (std.mem.eql(u8, e.procedure, "append_log_witness") and e.args.len == 2) {
+                        self.received_witness_exec.store(true, .release);
+                    }
+                },
+                else => {},
+            }
+        }
+    };
+
+    var rx = WitnessRx{ .listener = &listener, .allocator = testing.allocator };
+    const rx_thread = try std.Thread.spawn(core.compat.thread_start, WitnessRx.run, .{&rx});
+    defer rx_thread.join();
+
+    // Add one live peer and one dead peer.
+    var live_peer: *PeerConnection = undefined;
+    {
+        cluster.mutex.lock();
+        defer cluster.mutex.unlock();
+        live_peer = cluster.createPeerLocked(.{ 10, 99, 0, 10 }, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+        live_peer.mutex.lock();
+        live_peer.needs_sync = false;
+        live_peer.wakeLocked();
+        live_peer.mutex.unlock();
+
+        const dead_peer = cluster.createPeerLocked(.{ 10, 99, 0, 11 }, .{ 127, 0, 0, 1 }) orelse return error.OutOfMemory;
+        dead_peer.mutex.lock();
+        dead_peer.is_dead = true;
+        dead_peer.mutex.unlock();
+    }
+
+    // Wait for live_peer to connect (trigger connect by enqueuing a no-op? Wait:
+    // needs_sync was false, so set needs_sync or wait after waking; let's connect
+    // cleanly by sending a dummy write or letting needs_sync be false after connect).
+    // Trigger connect on live_peer by marking needs_sync=false only AFTER connect?
+    // Even simpler: send a witness request once connected — let's nudge worker to connect
+    // by calling replicateWrite after or just waiting: since needs_sync=false and queue=0,
+    // worker waits until a frame is queued. Let's enqueue a ping or mark connected via connect.
+    live_peer.mutex.lock();
+    live_peer.needs_sync = true;
+    live_peer.wakeLocked();
+    live_peer.mutex.unlock();
+
+    const deadline = core.compat.nowNs() + 2_000_000_000;
+    while (core.compat.nowNs() < deadline) {
+        live_peer.mutex.lock();
+        const is_conn = live_peer.connected;
+        live_peer.mutex.unlock();
+        if (is_conn) break;
+        core.compat.io().sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    const requested = try cluster.requestCheckpointWitnesses("audit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    try testing.expectEqual(@as(usize, 1), requested);
+
+    while (!rx.done.load(.acquire) and core.compat.nowNs() < deadline) {
+        core.compat.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    cluster.stop();
+    try testing.expect(rx.received_witness_exec.load(.acquire));
+}
+

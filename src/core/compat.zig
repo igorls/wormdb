@@ -808,6 +808,20 @@ fn setNonblocking(handle: std.posix.fd_t) !void {
     if (std.c.fcntl(handle, std.posix.F.SETFL, flags | nonblock) < 0) return error.Unexpected;
 }
 
+fn clearNonblocking(handle: std.posix.fd_t) !void {
+    const flags = std.c.fcntl(handle, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return error.Unexpected;
+    const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
+    if (std.c.fcntl(handle, std.posix.F.SETFL, flags & ~nonblock) < 0) return error.Unexpected;
+}
+
+/// Shut both directions down on a raw POSIX socket fd without closing it,
+/// waking any thread blocked in connect/read/write so it can unwind cleanly.
+pub fn shutdownFd(handle: std.posix.fd_t) void {
+    if (comptime wasm_target or builtin.os.tag == .windows) return;
+    _ = std.c.shutdown(handle, std.posix.SHUT.RDWR);
+}
+
 fn waitReadable(handle: std.posix.fd_t, deadline_ns: i128) !void {
     while (true) {
         const remaining = deadline_ns - nowNs();
@@ -826,10 +840,24 @@ fn waitReadable(handle: std.posix.fd_t, deadline_ns: i128) !void {
 
 /// POSIX readiness wait for socket writability bounded by an absolute deadline.
 fn waitWritable(handle: std.posix.fd_t, deadline_ns: i128) !void {
+    return waitWritableCancelable(handle, deadline_ns, null);
+}
+
+/// POSIX readiness wait for socket writability bounded by an absolute deadline
+/// and an optional cooperative cancellation flag.
+fn waitWritableCancelable(
+    handle: std.posix.fd_t,
+    deadline_ns: i128,
+    cancel: ?*const std.atomic.Value(bool),
+) !void {
     while (true) {
+        if (cancel) |flag| {
+            if (flag.load(.acquire)) return error.Canceled;
+        }
         const remaining = deadline_ns - nowNs();
         if (remaining <= 0) return error.Timeout;
-        const ms: c_int = @intCast(@min(@divTrunc(remaining + 999_999, 1_000_000), std.math.maxInt(c_int)));
+        const max_ms: i128 = if (cancel != null) 50 else std.math.maxInt(c_int);
+        const ms: c_int = @intCast(@min(@divTrunc(remaining + 999_999, 1_000_000), max_ms));
         var pfd = std.posix.pollfd{ .fd = handle, .events = std.posix.POLL.OUT, .revents = 0 };
         const rc = std.c.poll(@ptrCast(&pfd), 1, ms);
         if (rc < 0) {
@@ -1161,6 +1189,64 @@ pub const net = if (wasm_target) struct {} else struct {
         const zio = io();
         const stream = try std.Io.net.IpAddress.connect(&addr.inner, zio, .{ .mode = .stream });
         return .{ .inner = stream };
+    }
+
+    /// Bounded non-blocking TCP connect with `timeout_ms` deadline and optional
+    /// cancellation flag. On POSIX, connects non-blocking and polls with
+    /// `waitWritableCancelable` before clearing `O_NONBLOCK` so subsequent I/O
+    /// honors `SO_SNDTIMEO`/`SO_RCVTIMEO`.
+    pub fn tcpConnectToAddressTimeout(
+        addr: Address,
+        timeout_ms: u32,
+        cancel: ?*const std.atomic.Value(bool),
+    ) !Stream {
+        if (comptime builtin.os.tag == .windows) {
+            return tcpConnectToAddress(addr);
+        }
+        if (cancel) |flag| {
+            if (flag.load(.acquire)) return error.Canceled;
+        }
+        const ip4 = switch (addr.inner) {
+            .ip4 => |v| v,
+            else => return tcpConnectToAddress(addr),
+        };
+        const fd = try socket(
+            std.posix.AF.INET,
+            std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
+            std.posix.IPPROTO.TCP,
+        );
+        errdefer close(fd);
+
+        try setNonblocking(fd);
+
+        var sa = std.mem.zeroes(std.posix.sockaddr.in);
+        sa.family = std.posix.AF.INET;
+        sa.port = std.mem.nativeToBig(u16, ip4.port);
+        sa.addr = @bitCast(ip4.bytes);
+
+        const rc = std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));
+        if (rc < 0) {
+            switch (std.posix.errno(rc)) {
+                .INPROGRESS, .AGAIN => {
+                    const deadline_ns = nowNs() + @as(i128, timeout_ms) * 1_000_000;
+                    try waitWritableCancelable(fd, deadline_ns, cancel);
+                    var so_err: c_int = 0;
+                    var so_len: std.posix.socklen_t = @sizeOf(c_int);
+                    if (std.c.getsockopt(
+                        fd,
+                        std.posix.SOL.SOCKET,
+                        std.posix.SO.ERROR,
+                        @ptrCast(&so_err),
+                        &so_len,
+                    ) != 0) return error.ConnectFailed;
+                    if (so_err != 0) return error.ConnectionRefused;
+                },
+                else => return error.ConnectionRefused,
+            }
+        }
+
+        try clearNonblocking(fd);
+        return .{ .inner = .{ .socket = .{ .handle = fd, .address = addr.inner } } };
     }
 };
 
@@ -1504,3 +1590,33 @@ test "thread_start leaves a stack to grow instead of committing all of it" {
     // What was left waiting was there to be used.
     try std.testing.expectEqual(@as(usize, 4 * (255 * 256 / 2)), probe.sum);
 }
+
+test "net.tcpConnectToAddressTimeout connects and honors cancel flag" {
+    if (comptime wasm_target) return error.SkipZigTest;
+    const testing = std.testing;
+
+    const listen_addr = try net.Address.parseIp("127.0.0.1", 0);
+    var listener = try listen_addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+    const port = listener.getPort();
+
+    var cancel_now = std.atomic.Value(bool).init(true);
+    try testing.expectError(
+        error.Canceled,
+        net.tcpConnectToAddressTimeout(net.Address.initIp4(.{ 127, 0, 0, 1 }, port), 2000, &cancel_now),
+    );
+
+    var cancel_false = std.atomic.Value(bool).init(false);
+    var client = try net.tcpConnectToAddressTimeout(net.Address.initIp4(.{ 127, 0, 0, 1 }, port), 2000, &cancel_false);
+    defer client.close();
+
+    var accepted = try listener.accept();
+    defer accepted.stream.close();
+
+    try client.writeAll("ok");
+    var buf: [2]u8 = undefined;
+    const n = try accepted.stream.read(&buf);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqualStrings("ok", &buf);
+}
+

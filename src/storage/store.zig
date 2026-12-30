@@ -1144,6 +1144,56 @@ pub const Store = struct {
         }
     }
 
+    /// Owned copy of one live store entry, produced by `snapshotShard` so
+    /// callers (e.g. async peer full-sync) can release `shard.mutex` before
+    /// performing any network I/O.
+    pub const SnapshotEntry = struct {
+        key: []u8,
+        value: []u8,
+        is_worm: bool,
+    };
+
+    pub fn shardCount() usize {
+        return SHARD_COUNT;
+    }
+
+    /// Copy all live entries in shard `shard_idx` into `out` while holding
+    /// `shard.mutex`, then release `shard.mutex` before returning.
+    /// Caller owns the duped `key` and `value` slices and must release them
+    /// with `freeSnapshotEntries`.
+    pub fn snapshotShard(
+        self: *Store,
+        shard_idx: usize,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(SnapshotEntry),
+    ) !void {
+        if (shard_idx >= SHARD_COUNT) return;
+        var shard = &self.shards[shard_idx];
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+
+        try out.ensureUnusedCapacity(allocator, shard.data.count());
+        var iter = shard.data.iterator();
+        while (iter.next()) |entry| {
+            const e = entry.value_ptr.*;
+            const key_copy = try allocator.dupe(u8, e.key);
+            errdefer allocator.free(key_copy);
+            const val_copy = try allocator.dupe(u8, e.value);
+            out.appendAssumeCapacity(.{
+                .key = key_copy,
+                .value = val_copy,
+                .is_worm = e.flags.is_worm,
+            });
+        }
+    }
+
+    pub fn freeSnapshotEntries(allocator: std.mem.Allocator, entries: []SnapshotEntry) void {
+        for (entries) |e| {
+            allocator.free(e.key);
+            allocator.free(e.value);
+        }
+    }
+
     /// Result of a prefix scan — all fields are arena-allocated copies.
     pub const ScanResult = struct {
         key: []const u8,
